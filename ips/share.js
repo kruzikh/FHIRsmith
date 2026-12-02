@@ -10,7 +10,7 @@
  * passport page takes in the browser, here on the server, against an SHL server - this
  * server's own shl module (an internal path, dispatched in-process) or another FHIRsmith's:
  *
- *   1. POST {shl}/create  { password, days, vhl }       -> { uuid, pword, link }
+ *   1. POST {shl}/create  { days, vhl }                 -> { uuid, pword, link }   (as a user with the shl "create" role)
  *   2. encrypt the document as a JWE (dir / A256GCM, a random 256-bit key)
  *   3. POST {shl}/upload  { uuid, pword, files: [{ cnt: base64(jwe), type }] }
  *   4. the shlink payload { url: link, flag: 'U', key, label }, base64url (no flag for a VHL:
@@ -24,8 +24,10 @@
  */
 
 const crypto = require('crypto');
+const fhirJson = require('../library/fhir/fhir-json');
 const jose = require('jose');
 const qrcode = require('qrcode-generator');
+const zlib = require('zlib');
 const { dispatch } = require('./tx-client');
 
 const DEFAULT_VIEWER = 'https://viewer.tcpdev.org/#';
@@ -45,15 +47,14 @@ function b64url(bytes) {
  */
 class ShlClient {
   /**
-   * @param {{server: string, password: string, days?: number, viewer?: string, timeoutMs?: number}} config
+   * @param {{server: string, token?: string, days?: number, viewer?: string, timeoutMs?: number}} config
+   *   token: for an SHL server elsewhere, an API token of a user there with the shl "create" role. A
+   *   server on this server is called as this server itself
    * @param {{app?: Object, log?: Object}} [options]
    */
   constructor(config, options = {}) {
     if (!config || typeof config.server !== 'string' || !config.server.trim()) {
       throw new Error('modules.ips.shl.server is required (a URL, or a path on this server)');
-    }
-    if (typeof config.password !== 'string' || !config.password) {
-      throw new Error('modules.ips.shl.password is required (the shl module\'s password)');
     }
     this.base = config.server.trim().replace(/\/+$/, '');
     this.internal = this.base.startsWith('/');
@@ -65,7 +66,10 @@ class ShlClient {
     }
     this.app = options.app || null;
     this.log = options.log || null;
-    this.password = config.password;
+    this.token = typeof config.token === 'string' && config.token ? config.token : null;
+    if (!this.internal && !this.token) {
+      throw new Error('modules.ips.shl.token is required for an SHL server elsewhere (an API token of a user there with the shl "create" role)');
+    }
     this.days = Number.isInteger(config.days) && config.days > 0 ? config.days : DEFAULT_DAYS;
     // the viewer the QR opens: the configured one, else the one share() is given (this
     // server's own, usually), else viewer.tcpdev.org
@@ -84,7 +88,9 @@ class ShlClient {
    */
   async post(path, body, host) {
     const target = `${this.base}${path}`;
-    const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json',
+      // who is asking: this server itself (in process), or the user the token belongs to
+      ...(this.internal ? require('../library/security/auth').internalHeaders() : { Authorization: `Bearer ${this.token}` }) };
     let status;
     let text;
     if (this.internal) {
@@ -136,7 +142,7 @@ class ShlClient {
   async share(bundle, options) {
     const kind = options.kind === 'vhl' ? 'vhl' : 'shl';
     const days = Number.isInteger(options.days) && options.days > 0 ? options.days : this.days;
-    const json = JSON.stringify(bundle);
+    const json = fhirJson.stringify(bundle);
     const keyBytes = crypto.randomBytes(32);
     const jwe = await new jose.CompactEncrypt(new TextEncoder().encode(json))
       .setProtectedHeader({ alg: 'dir', enc: 'A256GCM', cty: FHIR_JSON })
@@ -144,7 +150,7 @@ class ShlClient {
     if (jwe.length > MAX_SHARE_BYTES) {
       throw new Error(`The document is too big to share this way (${jwe.length} bytes encrypted; the limit is ${MAX_SHARE_BYTES})`);
     }
-    const created = await this.post('/create', { password: this.password, days, vhl: kind === 'vhl' }, options.host);
+    const created = await this.post('/create', { days, vhl: kind === 'vhl' }, options.host);
     if (typeof created.uuid !== 'string' || typeof created.pword !== 'string' || typeof created.link !== 'string') {
       throw new Error('The SHL server did not give a uuid, password and link');
     }
@@ -177,4 +183,78 @@ function qrSvg(text) {
   return qr.createSvgTag({ cellSize: 4, margin: 8, scalable: true });
 }
 
-module.exports = { ShlClient, qrSvg, DEFAULT_VIEWER, DEFAULT_DAYS, MAX_SHARE_BYTES };
+/**
+ * A QR code (error correction L) as a PNG: black on white, 1 bit grey, `scale` pixels a module,
+ * a 4 module quiet zone. For the API ($document), where the web page has the SVG.
+ * @returns {Buffer}
+ */
+function qrPng(text, scale = 8) {
+  const qr = qrcode(0, 'L');
+  qr.addData(text);
+  qr.make();
+  const margin = 4;
+  const n = qr.getModuleCount();
+  const size = (n + 2 * margin) * scale;
+  const rowBytes = Math.ceil(size / 8);
+  const raw = Buffer.alloc((rowBytes + 1) * size, 0);
+  for (let y = 0; y < size; y++) {
+    const row = y * (rowBytes + 1);
+    raw[row] = 0; // filter: none
+    for (let x = 0; x < size; x++) {
+      const mx = Math.floor(x / scale) - margin;
+      const my = Math.floor(y / scale) - margin;
+      const dark = mx >= 0 && my >= 0 && mx < n && my < n && qr.isDark(my, mx);
+      // 1 bit grey: 1 is white
+      if (!dark) {
+        raw[row + 1 + (x >> 3)] |= 0x80 >> (x & 7);
+      }
+    }
+  }
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(body));
+    return Buffer.concat([len, body, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 1; // bit depth
+  ihdr[9] = 0; // greyscale
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+
+/**
+ * Is this SHL server URL this server's own shl module: http(s), the host of hostName or of
+ * publicUrl, and the path /shl? (Then the ips module calls it in process, as this server.)
+ * @param {string} server - modules.ips.shl.server
+ * @param {{hostName?: string, publicUrl?: string}} self - config.hostName, auth.publicUrl
+ */
+function isOwnShlServer(server, { hostName, publicUrl } = {}) {
+  if (typeof server !== 'string' || !/^https?:\/\//i.test(server)) {
+    return false;
+  }
+  let u;
+  try {
+    u = new URL(server);
+  } catch {
+    return false;
+  }
+  const hosts = new Set();
+  if (typeof hostName === 'string' && hostName) {
+    hosts.add(hostName.toLowerCase());
+  }
+  try {
+    if (typeof publicUrl === 'string' && publicUrl) {
+      hosts.add(new URL(publicUrl).host.toLowerCase());
+    }
+  } catch {
+    // not a URL: config-check says so
+  }
+  return hosts.has(u.host.toLowerCase()) && u.pathname.replace(/\/+$/, '') === '/shl';
+}
+
+module.exports = { ShlClient, qrSvg, qrPng, isOwnShlServer, DEFAULT_VIEWER, DEFAULT_DAYS, MAX_SHARE_BYTES };

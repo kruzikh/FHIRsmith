@@ -4,9 +4,9 @@
  */
 const http = require('http');
 const path = require('path');
-const { loadSettings, classify, isFastLane, pickTarget, createLauncher, memorySampler, childExecArgv } = require('../../cluster');
-const { defaultWorkers } = require('../../library/worker-count');
-const memoryGuard = require('../../library/memory-guard');
+const { loadSettings, classify, isFastLane, isHeavyLane, isXml, laneProcs, pickTarget, createLauncher, memorySampler, childExecArgv } = require('../../cluster');
+const { defaultWorkers } = require('../../library/cluster/worker-count');
+const memoryGuard = require('../../library/monitor/memory-guard');
 
 const FAKE = path.join(__dirname, '..', 'utils', 'fake-upstream.js');
 const TX = ['/r4', '/r5'];
@@ -29,6 +29,29 @@ function get(port, urlPath, headers = {}, { method = 'GET', agent = false } = {}
     });
     req.on('error', reject);
     req.end();
+  });
+}
+
+// a POST with a body of `size` bytes (sent with its Content-Length)
+function post(port, urlPath, size, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const body = Buffer.alloc(size, 'x');
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method: 'POST', agent: false,
+      headers: { 'Content-Type': 'application/fhir+json', 'Content-Length': String(size), ...headers } }, (res) => {
+      let text = '';
+      res.on('data', d => { text += d; });
+      res.on('end', () => {
+        let json = null;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          // not JSON
+        }
+        resolve({ status: res.statusCode, json });
+      });
+    });
+    req.on('error', reject);
+    req.end(body);
   });
 }
 
@@ -159,6 +182,69 @@ describe('routing rules', () => {
     expect(pickTarget({ to: 'tx' }, procs, () => false).code).toBe('tx2');
   });
 
+  test('the heavy lane: a tx request with a body over the threshold, by Content-Length', () => {
+    const heavy = (url, len, minBytes = 1000) => isHeavyLane({ method: 'POST', url, headers: len === undefined ? {} : { 'content-length': len } }, TX, minBytes);
+    expect(heavy('/r4/ValueSet/$validate-code', '1001')).toBe(true);
+    expect(heavy('/r4/ValueSet/$validate-code', '1000')).toBe(false);
+    // no Content-Length (chunked), or not a number: not known to be large
+    expect(heavy('/r4/ValueSet/$validate-code', undefined)).toBe(false);
+    expect(heavy('/r4/ValueSet/$validate-code', '1e9')).toBe(false);
+    // not a tx path; or the lane is off
+    expect(heavy('/packages/upload', '5000')).toBe(false);
+    expect(heavy('/r4/ValueSet/$validate-code', '5000', 0)).toBe(false);
+  });
+
+  test('the heavy lane: XML, as the server decides it (by _format, else Accept), or a body in XML', () => {
+    const xml = (url, headers = {}) => isXml({ url, headers });
+    expect(xml('/r4/CodeSystem/icd10cm?_format=xml')).toBe(true);
+    expect(xml('/r4/CodeSystem/icd10cm?format=application/fhir%2Bxml')).toBe(true);
+    // the page's XML tab renders the whole resource as XML
+    expect(xml('/r4/CodeSystem/icd10cm?_format=html/xml')).toBe(true);
+    expect(xml('/r4/CodeSystem/icd10cm', { accept: 'application/fhir+xml' })).toBe(true);
+    expect(xml('/r4/CodeSystem/icd10cm', { accept: 'application/xml+fhir;q=0.9' })).toBe(true);
+    // _format wins over Accept, as it does in the server
+    expect(xml('/r4/CodeSystem/icd10cm?_format=json', { accept: 'application/fhir+xml' })).toBe(false);
+    expect(xml('/r4/CodeSystem/icd10cm?_format=html', { accept: 'application/fhir+xml' })).toBe(false);
+    // a browser names XML after HTML: it gets HTML
+    expect(xml('/r4/CodeSystem/icd10cm', { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' })).toBe(false);
+    expect(xml('/r4/CodeSystem/icd10cm', { accept: 'application/fhir+json' })).toBe(false);
+    expect(xml('/r4/CodeSystem/icd10cm')).toBe(false);
+    // a body in XML, whatever is asked for
+    expect(xml('/r4/ValueSet/$validate-code', { 'content-type': 'application/fhir+xml', accept: 'application/fhir+json' })).toBe(true);
+    // in the lane with xml on, whatever the size; not with it off; not off a tx path
+    const req = { method: 'GET', url: '/r4/CodeSystem/icd10cm?_format=xml', headers: {} };
+    expect(isHeavyLane(req, TX, 1000, true)).toBe(true);
+    expect(isHeavyLane(req, TX, 1000, false)).toBe(false);
+    expect(isHeavyLane({ ...req, url: '/packages/x?_format=xml' }, TX, 1000, true)).toBe(false);
+  });
+
+  test('the heavy lane: which processes a request may go to', () => {
+    const procs = [
+      { code: 'm0', role: 'master', servesTx: true, ready: true, heavy: false, heavyOutstanding: 0 },
+      { code: 'tx1', role: 'tx-worker', servesTx: true, ready: true, heavy: false, heavyOutstanding: 0 },
+      { code: 'tx2', role: 'tx-worker', servesTx: true, ready: true, heavy: true, heavyOutstanding: 0 }
+    ];
+    const codes = (route, heavy) => laneProcs(route, heavy, procs).map(p => p.code);
+    // a heavy request: the lane only
+    expect(codes({ to: 'tx' }, true)).toEqual(['tx2']);
+    // another: anywhere, while the lane has no heavy request
+    expect(codes({ to: 'tx' }, false)).toEqual(['m0', 'tx1', 'tx2']);
+    // and not to the lane while it has one
+    procs[2].heavyOutstanding = 1;
+    expect(codes({ to: 'tx' }, false)).toEqual(['m0', 'tx1']);
+    // the master's own requests and a cache-id's owner aren't affected
+    expect(codes({ to: 'master' }, false)).toEqual(['m0', 'tx1', 'tx2']);
+    expect(codes({ to: 'owner', code: 'tx2' }, false)).toEqual(['m0', 'tx1', 'tx2']);
+    // the lane not ready: a heavy request goes anywhere, rather than nowhere
+    procs[2].ready = false;
+    expect(codes({ to: 'tx' }, true)).toEqual(['m0', 'tx1', 'tx2']);
+    // only the lane ready: the others go there too
+    procs[2].ready = true;
+    procs[0].ready = false;
+    procs[1].ready = false;
+    expect(codes({ to: 'tx' }, false)).toEqual(['m0', 'tx1', 'tx2']);
+  });
+
   test('the children get the launcher\'s Node flags, but not a debugger\'s or a watcher\'s', () => {
     expect(childExecArgv(['--inspect', '--max-old-space-size=8192', '--inspect-brk=0.0.0.0:9229', '--watch', '--watch-path=./x',
       '--watch-path', './y', '--inspect-port', '9230', '--inspect-wait', '--debug-port=1', '--expose-gc', '--watch-preserve-output',
@@ -230,6 +316,34 @@ describe('routing rules', () => {
     expect([s.fastLaneExtra, s.fastLaneMaxBytes, s.normalMinSlots]).toEqual([4, 1024, 4]);
     const s5 = loadSettings([], {}, { ...config, server: { cluster: { fastLaneExtra: 0, fastLaneMaxBytes: 0, normalMinSlots: 0 } } });
     expect([s5.fastLaneExtra, s5.fastLaneMaxBytes, s5.normalMinSlots]).toEqual([0, 0, 0]);
+    // the heavy lane: bodies over 1 MB, to one tx-worker; 0 turns it off; not a count is an error
+    expect([s.heavyLaneMinBytes, s.heavyLaneProcesses, s.heavyLaneXml]).toEqual([1024 * 1024, 1, true]);
+    const s6 = loadSettings([], {}, { ...config, server: { cluster: { heavyLaneMinBytes: 0, heavyLaneProcesses: 2, heavyLaneXml: false } } });
+    expect([s6.heavyLaneMinBytes, s6.heavyLaneProcesses, s6.heavyLaneXml]).toEqual([0, 2, false]);
+    expect(() => loadSettings([], {}, { ...config, server: { cluster: { heavyLaneXml: 'yes' } } })).toThrow(/heavyLaneXml must be true or false/);
+    expect(() => loadSettings([], {}, { ...config, server: { cluster: { heavyLaneMinBytes: -1 } } })).toThrow(/heavyLaneMinBytes must be a whole number/);
+    expect(() => loadSettings([], {}, { ...config, server: { cluster: { heavyLaneProcesses: 'one' } } })).toThrow(/heavyLaneProcesses must be a whole number/);
+  });
+
+  test('with the rest module, a jobs process: started after the master, on the port after the workers, never routed to', () => {
+    const config = { server: { port: 20000, cluster: { workers: 2 } },
+      modules: { tx: { enabled: true, instanceCode: 'main', endpoints: [{ path: '/r4/' }] }, rest: { enabled: true, endpoints: [] } } };
+    const s = loadSettings([], {}, config);
+    expect(s.procs.map(p => [p.code, p.role, p.port, p.servesTx])).toEqual([
+      ['main', 'master', 20001, true], ['j1', 'jobs', 20004, false], ['tx1', 'tx-worker', 20002, true], ['tx2', 'tx-worker', 20003, true]]);
+    // it reaches a terminology server on this server through the launcher's port
+    expect(s.procs[1].env).toEqual({ FHIRSMITH_FRONT_DOOR: 'http://127.0.0.1:20000' });
+    // no request goes to it: the master's paths go to the master, tx ones to the tx processes
+    for (const url of ['/', '/r4/metadata', '/r4/ValueSet/$expand']) {
+      const target = pickTarget(classify(url, {}, s.txPaths), s.procs.map(p => ({ ...p, ready: true, outstanding: 0 })));
+      expect(target.role).not.toBe('jobs');
+    }
+    // server.cluster.jobsProcess false: none (the master runs the jobs)
+    expect(loadSettings([], {}, { ...config, server: { cluster: { workers: 2, jobsProcess: false } } }).procs.map(p => p.role)).toEqual(['master', 'tx-worker', 'tx-worker']);
+    expect(() => loadSettings([], {}, { ...config, server: { cluster: { jobsProcess: 'yes' } } })).toThrow(/jobsProcess must be true or false/);
+    // its port counts among the internal ones
+    expect(() => loadSettings([], {}, { ...config, server: { port: 20003, cluster: { internalPort: 20000, workers: 2 } } })).toThrow(/public port 20003 is one of the internal ports 20000-20003/);
+    expect(() => loadSettings([], {}, { ...config, modules: { ...config.modules, tx: { ...config.modules.tx, instanceCode: 'j1' } } })).toThrow(/also the code of the jobs process/);
   });
 });
 
@@ -635,6 +749,49 @@ describe('the launcher, with fake processes', () => {
       const slow2 = await busy(2);
       expect((await get(PORT, '/r4/CodeSystem/$lookup')).status).toBe(503);
       await Promise.all(slow2);
+    });
+
+    test('the heavy lane: a large body goes to the lane, and the others keep off it while it is there', async () => {
+      const lines = [];
+      launcher = createLauncher({ ...queued(5000), maxOutstanding: 4, heavyLaneMinBytes: 1000, log: (m) => lines.push(m) });
+      await launcher.start();
+      await until(() => launcher.procs.every(p => p.ready));
+      expect(lines.filter(l => l.startsWith('heavy lane:'))).toEqual([expect.stringMatching(/^heavy lane: tx requests with a body over 1000 bytes or in or for XML, without a cache-id, go to tx2, /)]);
+      // small bodies go anywhere; large ones to the lane
+      expect((await post(PORT, '/r4/ValueSet/$validate-code', 500)).json.code).toMatch(/^tx[12]$/);
+      expect((await post(PORT, '/r4/ValueSet/$validate-code', 5000)).json.code).toBe('tx2');
+      // while the lane has a large one, every other request goes to tx1 (four at a time:
+      // tx2 has room for them, but they don't go there)
+      const big = post(PORT, '/r4/ValueSet/$validate-code?delay=800', 5000);
+      await until(() => launcher.procs.find(p => p.code === 'tx2').heavyOutstanding === 1);
+      const others = await Promise.all([1, 2, 3, 4].map(() => post(PORT, '/r4/ValueSet/$validate-code', 500)));
+      expect(others.map(r => r.json.code)).toEqual(['tx1', 'tx1', 'tx1', 'tx1']);
+      expect((await big).json.code).toBe('tx2');
+      // XML, whatever the size; and while it is there, the others keep off
+      const xmlRead = get(PORT, '/r4/CodeSystem/icd10cm?_format=xml&delay=800');
+      await until(() => launcher.procs.find(p => p.code === 'tx2').heavyOutstanding === 1);
+      expect((await get(PORT, '/r4/CodeSystem/$lookup?code=1', { Accept: 'application/fhir+json' })).json.code).toBe('tx1');
+      expect((await xmlRead).json.code).toBe('tx2');
+      expect((await get(PORT, '/r4/CodeSystem/icd10cm', { Accept: 'application/fhir+xml' })).json.code).toBe('tx2');
+      // a large one with a cache-id goes to its owner
+      expect((await post(PORT, '/r4/ValueSet/$validate-code', 5000, { 'X-Cache-Id': 'tx1.x' })).json.code).toBe('tx1');
+      expect(launcher.procs.every(p => p.outstanding === 0 && p.heavyOutstanding === 0)).toBe(true);
+      await launcher.stop();
+      // XML only: a large JSON body goes anywhere
+      lines.length = 0;
+      launcher = createLauncher({ ...queued(5000), heavyLaneMinBytes: 0, log: (m) => lines.push(m) });
+      await launcher.start();
+      await until(() => launcher.procs.every(p => p.ready));
+      expect(lines.filter(l => l.startsWith('heavy lane:'))).toEqual([expect.stringMatching(/^heavy lane: tx requests in or for XML, without a cache-id, go to tx2, /)]);
+      expect((await get(PORT, '/r4/CodeSystem/icd10cm?_format=xml')).json.code).toBe('tx2');
+      await launcher.stop();
+      // 0 and false: no lane
+      lines.length = 0;
+      launcher = createLauncher({ ...queued(5000), heavyLaneMinBytes: 0, heavyLaneXml: false, log: (m) => lines.push(m) });
+      await launcher.start();
+      await until(() => launcher.procs.every(p => p.ready));
+      expect(lines.filter(l => l.startsWith('heavy lane:'))).toEqual(['heavy lane: off (heavyLaneMinBytes is 0 and heavyLaneXml false, or heavyLaneProcesses is 0)']);
+      expect(launcher.procs.some(p => p.heavy)).toBe(false);
     });
 
     test('a CORS preflight doesn\'t wait', async () => {

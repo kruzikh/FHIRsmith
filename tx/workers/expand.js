@@ -12,12 +12,12 @@ const { TerminologyWorker } = require('./worker');
 const {TxParameters} = require("../params");
 const {Designations, SearchFilterText} = require("../library/designations");
 const {Extensions} = require("../library/extensions");
-const {getValuePrimitive, getValueName, validateParameter} = require("../../library/utilities");
-const {div} = require("../../library/html");
-const { Issue, OperationOutcome, buildOperationOutcome, outcomeFromError } = require('../library/operation-outcome');
+const {getValuePrimitive, getValueName, validateParameter} = require("../../library/utils/utilities");
+const {div} = require("../../library/html/html");
+const { Issue, buildOperationOutcome } = require('../library/operation-outcome');
 const crypto = require('crypto');
 const ValueSet = require("../library/valueset");
-const {VersionUtilities} = require("../../library/version-utilities");
+const {VersionUtilities} = require("../../library/fhir/version-utilities");
 const {debugLog} = require("../operation-context");
 const { splitFilters, supplementFilter } = require('./supplement-filters');
 
@@ -48,7 +48,23 @@ const TotalStatus = {
 // include filters that select by concept: one that names a code the code system doesn't have is
 // reported (see ValueSetExpander.#filterNamesUnknownCode)
 const UNKNOWN_CONCEPT_FILTER_PROPS = new Set(['concept', 'code']);
-const UNKNOWN_CONCEPT_FILTER_OPS = new Set(['=', 'is-a', 'descendent-of', 'child-of', 'descendent-leaf', 'generalizes']);
+const UNKNOWN_CONCEPT_FILTER_OPS = new Set(['=', 'is-a', 'descendent-of', 'child-of', 'descendent-leaf', 'generalizes', 'in']);
+
+/**
+ * The codes an include filter that selects by concept names: its value, or for `in`, each code
+ * of its comma separated list. [] for any other filter
+ * @param {Object} fc - the filter (property, op, value)
+ * @returns {string[]}
+ */
+function filterConceptCodes(fc) {
+  if (!fc || !fc.value || !UNKNOWN_CONCEPT_FILTER_PROPS.has(fc.property) || !UNKNOWN_CONCEPT_FILTER_OPS.has(fc.op)) {
+    return [];
+  }
+  if (fc.op === 'in') {
+    return String(fc.value).split(',').map(c => c.trim()).filter(c => c.length > 0);
+  }
+  return [fc.value];
+}
 
 class ImportedValueSet {
   /**
@@ -650,26 +666,31 @@ class ValueSetExpander {
 
   /**
    * An include filter that selects by concept (is-a, descendent-of, child-of, descendent-leaf,
-   * generalizes, =) names a code that isn't in its code system: like a listed code that isn't
+   * generalizes, =, and in - any code of its list) names a code that isn't in its code system:
+   * like a listed code that isn't
    * (see #unknownListedCode), the value set can't be expanded (errorsForInvalidCodes), or the
    * include contributes no codes, and the expansion says so. Checked here, before the provider is
    * asked, so every code system behaves the same way (left to themselves, some return nothing,
-   * some fail). is-not-a, in, not-in and regex are not checked
+   * some fail). is-not-a, not-in and regex are not checked
    * @returns {Promise<boolean>} true if a filter names an unknown code (the include is skipped)
    */
   async #filterNamesUnknownCode(cs, filters) {
     let unknown = false;
     for (const fc of filters) {
-      if (!fc.value || !UNKNOWN_CONCEPT_FILTER_PROPS.has(fc.property) || !UNKNOWN_CONCEPT_FILTER_OPS.has(fc.op)) {
-        continue;
+      let missing = false;
+      for (const code of filterConceptCodes(fc)) {
+        let loc = null;
+        try {
+          loc = await cs.locate(code);
+        } catch (e) {
+          loc = null;
+        }
+        if (!loc || !loc.context) {
+          missing = true;
+          break;
+        }
       }
-      let loc = null;
-      try {
-        loc = await cs.locate(fc.value);
-      } catch (e) {
-        loc = null;
-      }
-      if (!loc || !loc.context) {
+      if (missing) {
         const system = this.canonical(cs.system(), cs.version());
         this.#unknownCode(cs, 'VALUESET_EXPANSION_FILTER_UNKNOWN_CODE', [fc.property, fc.op, fc.value, system],
           system + '#' + fc.property + ' ' + fc.op + ' ' + fc.value);
@@ -1130,6 +1151,11 @@ class ValueSetExpander {
         && !(this.count > 0 && this.count <= this.limitCount)) {
       throw new Issue("error", "too-costly", null, 'VALUESET_TOO_COSTLY', this.tooCostlyCountMessage(vsSrc.vurl || vsSrc.url, selection.total, this.limitCount), null, 422).withDiagnostics(this.worker.opContext.diagnostics());
     }
+    // count=0 with a filter: the usual path walks the selection to count it, and refuses at the walk
+    // limit (#checkLimit); only a whole-system include is counted without a walk (countAllCodes)
+    if (!wholeSystemInclude && this.count === 0 && this.walkLimit > 0 && selection.total > this.walkLimit) {
+      throw new Issue("error", "too-costly", null, 'VALUESET_TOO_COSTLY', this.tooCostlyMessage(vsSrc.url, '>' + this.walkLimit), null, 422).withDiagnostics(this.worker.opContext.diagnostics());
+    }
 
     for (const cset of [...includes, ...excludes]) {
       this.worker.checkSupplements(cs, cset, this.requiredSupplements, this.usedSupplements);
@@ -1140,7 +1166,11 @@ class ValueSetExpander {
       notClosed.value = true;
       const wholeSystem = includes.some(cset => !(cset.filter || []).length);
       if (wholeSystem && cs.isNotClosed() && !Extensions.has(expansion, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason")) {
-        // as the usual path says for a whole grammar-based code system
+        // as the usual path says for a whole grammar-based code system, in its order: unclosed,
+        // then the reason
+        if (!Extensions.has(expansion, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed")) {
+          Extensions.addBoolean(expansion, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed", true);
+        }
         Extensions.addString(expansion, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason", "The code System '" + cs.system() + "' has a grammar and so has infinite members");
       }
     }
@@ -1170,12 +1200,46 @@ class ValueSetExpander {
         }
       }
     }
-    if (selection.total != null && selection.total >= 0) {
+    // the total as the usual path reports it: always for count=0; otherwise only for a selection
+    // within the response limit (#finishIfPageFilled: a paged walk that reaches the limit has no
+    // total, so the whole of LOINC or SNOMED CT with count=3 has none), or one whose page is never
+    // filled (the walk then runs to the end and counts everything: an offset past the last page)
+    if (selection.total != null && selection.total >= 0 && (this.count === 0 || this.limitCount <= 0 || selection.total < this.limitCount
+        || (this.count > 0 && selection.total - Math.max(this.offset, 0) < this.count))) {
       this.addToTotal(selection.total);
     } else {
       this.noTotal();
     }
+    // where the walk ends with the expansion finished (#finishIfPageFilled), it skips what follows
+    // the compose in expand(), such as the required-supplement check: the same here, so a value set
+    // naming a supplement that no code system takes gets the walk's answer
+    if (this.#walkFinishesAfterPage(compose, cs, excludeInactive, selection.total)) {
+      throw new Issue('information', 'informational', null, null, null, null).setFinished();
+    }
     return true;
+  }
+
+  /**
+   * Whether the usual path's paged walk of this compose would stop with the expansion finished
+   * (#finishIfPageFilled, after each code it adds or counts): its page is full, and either the
+   * walk took the provider's size as the total (#useProviderSize: one include, the whole system or
+   * one filter, #sizeIsTotal), or the codes it has walked reach the response limit. Otherwise it
+   * counts every code to the end, and the expansion goes on as an unpaged one does.
+   * @param {number} total - the selection's total (null or -1: not counted)
+   */
+  #walkFinishesAfterPage(compose, cs, excludeInactive, total) {
+    if (!(this.count > 0 && this.offset >= 0) || this.fullList.length < this.count) {
+      return false;
+    }
+    if (total == null || total < 0 || this.limitCount <= 0 || total >= this.limitCount) {
+      return true;
+    }
+    const includes = compose.include || [];
+    if (includes.length !== 1 || !this.#sizeIsTotal(compose, cs, excludeInactive)) {
+      return false;
+    }
+    const filters = includes[0].filter || [];
+    return filters.length === 0 ? !this.params.excludeNotForUI && !cs.isNotClosed() : filters.length === 1;
   }
 
   async includeCodes(cset, path, vsSrc, compose, filter, expansion, excludeInactive, notClosed) {
@@ -1757,24 +1821,18 @@ class ValueSetExpander {
 
         if (cset.concept) {
           this.worker.opContext.log('iterate concepts');
-          const cds = new Designations(this.worker.i18n.languageDefinitions);
-          // a text filter matches designations in one language (see CodeSystemProvider.searchLanguage)
-          const searchLang = filter.isNull ? null : cs.searchLanguage(this.params.requestedLanguages());
           // each listed code is located next: a provider may read them together, and hand back what it read
           const prefetched = await cs.prefetchCodes(cset.concept.map(cc => cc.code), false);
           for (const [ci, cc] of cset.concept.entries()) {
             await this.worker.checkAndYield('processCodes#3');
-            cds.clear();
             Extensions.checkNoModifiers(cc, 'ValueSetExpander.processCodes', path + '.concept[' + ci + ']', vsSrc.vurl);
             const cctxt = await cs.locate(cc.code, prefetched);
+            // a listed code is excluded whatever the text filter: the filter narrows what is
+            // included, so excluding a code it does not match changes nothing
             if (cctxt && cctxt.context && (!this.params.activeOnly || !await cs.isInactive(cctxt.context)) && await this.passesFilters(cs, cctxt.context, prep, filters, 0)) {
-              if (filter.passesDesignations(cds, searchLang, cs.defLang()) || filter.passesCode(cc.code)) {
-                let ov = Extensions.readString(cc, 'http://hl7.org/fhir/StructureDefinition/itemWeight');
-                if (!ov) {
-                  ov = await cs.itemWeight(cctxt.context);
-                }
-                this.excludeCode(cs, await cs.system(), await cs.version(), cc.code, expansion, valueSets);
-              }
+              // excluded as the include puts it in the expansion (expansionCode): the code system's
+              // form, when the value set writes it in another case (#434) or form
+              this.excludeCode(cs, await cs.system(), await cs.version(), await cs.expansionCode(cctxt.context, cc.code), expansion, valueSets);
             }
           }
         }
@@ -2141,7 +2199,7 @@ class ValueSetExpander {
       result.purpose = undefined;
       result.compose = undefined;
       result.description = undefined;
-      result.contactList = undefined;
+      result.contact = undefined;
       result.copyright = undefined;
       result.publisher = undefined;
       result.extension = undefined;
@@ -2292,6 +2350,12 @@ class ValueSetExpander {
       this.addExpansionIssue(result, exp, [...this.unknownCodes.values()].map(u =>
         new Issue('warning', 'code-invalid', null, u.msgId,
           this.worker.i18n.translate(u.msgId, this.params.HTTPLanguages, u.params), 'invalid-code')));
+    }
+    // a request supplement with the url of the code system it supplements (see
+    // TerminologyWorker.noteSupplementsWithCodeSystemUrl)
+    const sameUrl = this.worker.sameUrlSupplementIssues();
+    if (sameUrl.length > 0) {
+      this.addExpansionIssue(result, exp, sameUrl);
     }
     if (this.capCut) {
       this.addExpansionIssue(result, exp, new Issue('warning', 'business-rule', null, 'VALUESET_EXPANSION_CODESYSTEM_LIMITED',
@@ -2959,7 +3023,8 @@ class ValueSetExpander {
   }
 
   getPropValue(cc, name) {
-    for (let p of cc.property) {
+    // a code only has a property array when one of the properties asked for has a value for it
+    for (let p of cc.property || []) {
       if (p.code == name) {
         return getValuePrimitive(p);
       }
@@ -3043,14 +3108,7 @@ class ExpandWorker extends TerminologyWorker {
       this.log.error(error);
       debugLog(error);
       req.logInfo = this.usedSources.join("|")+" - error"+(error.msgId  ? " "+error.msgId : "");
-      const statusCode = error.statusCode || 500;
-      if (error instanceof Issue) {
-        let oo = new OperationOutcome();
-        oo.addIssue(error);
-        return res.status(error.statusCode || 500).json(oo.jsonObj);
-      } else {
-        return res.status(statusCode).json(outcomeFromError(error));
-      }
+      return res.status(error.statusCode || 500).json(this.errorOutcome(error));
     }
   }
 
@@ -3067,8 +3125,7 @@ class ExpandWorker extends TerminologyWorker {
       this.log.error(error);
       debugLog(error);
       req.logInfo = this.usedSources.join("|")+" - error"+(error.msgId  ? " "+error.msgId : "");
-      const statusCode = error.statusCode || 500;
-      return res.status(statusCode).json(outcomeFromError(error));
+      return res.status(error.statusCode || 500).json(this.errorOutcome(error));
     }
   }
 
@@ -3119,7 +3176,7 @@ class ExpandWorker extends TerminologyWorker {
     }
 
     // Handle tx-resource and cache-id parameters
-    this.setupAdditionalResources(params);
+    await this.setupAdditionalResources(params);
     const logExtraOutput = this.findParameter(params, 'logExtraOutput');
 
     let txp = new TxParameters(this.opContext.i18n.languageDefinitions, this.opContext.i18n, false);
@@ -3186,7 +3243,7 @@ class ExpandWorker extends TerminologyWorker {
     this.addHttpParams(req, params);
 
     // Handle tx-resource and cache-id parameters
-    this.setupAdditionalResources(params);
+    await this.setupAdditionalResources(params);
     const logExtraOutput = this.findParameter(params, 'logExtraOutput');
 
     let txp = new TxParameters(this.opContext.i18n.languageDefinitions, this.opContext.i18n, false);
@@ -3228,6 +3285,7 @@ class ExpandWorker extends TerminologyWorker {
     } else {
       params = this.queryToParameters(req.query);
     }
+    this.addHttpParams(req, params);
 
     // Check for context parameter - not supported yet
     const contextParam = this.findParameter(params, 'context');
@@ -3237,7 +3295,7 @@ class ExpandWorker extends TerminologyWorker {
     }
 
     // Handle tx-resource and cache-id parameters
-    this.setupAdditionalResources(params);
+    await this.setupAdditionalResources(params);
     const logExtraOutput = this.findParameter(params, 'logExtraOutput');
 
     let txp = new TxParameters(this.opContext.i18n.languageDefinitions, this.opContext.i18n, false);
@@ -3265,6 +3323,12 @@ class ExpandWorker extends TerminologyWorker {
    */
   async doExpand(valueSet, params, logExtraOutput) {
     this.deadCheck('doExpand');
+    // a web page for someone not logged in (auth.loginForExpensive) that names no count shows at
+    // most this many rows (tx.js, webLoginNeeded): before the cache key, which has the count in it
+    const anonymousMaxRows = this.opContext.anonymousMaxRows;
+    if (anonymousMaxRows > 0 && !(params.count >= 0)) {
+      params.count = anonymousMaxRows;
+    }
 
     const expansionCache = this.opContext.expansionCache;
     // Compute cache key (only if caching is available and not debugging)
@@ -3349,6 +3413,7 @@ class ExpandWorker extends TerminologyWorker {
 }
 
 module.exports = {
+  filterConceptCodes,
   ExpandWorker,
   ValueSetExpander,
   ValueSetCounter,

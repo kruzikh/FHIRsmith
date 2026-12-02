@@ -3,7 +3,7 @@ const path = require('path');
 
 const {CodeSystem} = require('../../tx/library/codesystem');
 const {FhirCodeSystemFactory, FhirCodeSystemProvider, FhirCodeSystemProviderContext} = require('../../tx/cs/cs-cs');
-const {Languages, Language} = require('../../library/languages');
+const {Languages, Language} = require('../../library/i18n/languages');
 const {OperationContext} = require("../../tx/operation-context");
 const {Designations, SearchFilterText} = require("../../tx/library/designations");
 const {TestUtilities} = require("../test-utilities");
@@ -678,10 +678,10 @@ describe('FHIR CodeSystem Provider', () => {
         expect(isDeprecated).toBe(false);
       });
 
-      test('should return true for retired concepts', async () => {
+      test('should return false for retired concepts - retired is inactive, not deprecated', async () => {
         // code2 has status=retired property
-        const isDeprecated = await simpleProvider.isDeprecated('code2');
-        expect(isDeprecated).toBe(true);
+        expect(await simpleProvider.isDeprecated('code2')).toBe(false);
+        expect(await simpleProvider.isInactive('code2')).toBe(true);
       });
     });
 
@@ -1749,6 +1749,40 @@ describe('FHIR CodeSystem Provider', () => {
 
           // Should match "old" values
           expect(results.findConceptByCode('code1')).toBeDefined();
+        });
+      });
+
+      describe('Property filters on concepts that lack the property', () => {
+        // dddUnit-style: some concepts have the property, some have other properties, some have none
+        let sparseProvider;
+        beforeEach(() => {
+          sparseProvider = factory.build(opContext, [], new CodeSystem({
+            resourceType: 'CodeSystem', url: 'urn:test:sparse', version: '1', status: 'active', content: 'complete',
+            property: [{ code: 'unit', type: 'code' }, { code: 'other', type: 'string' }],
+            concept: [
+              { code: 'mg', property: [{ code: 'unit', valueCode: 'mg' }] },
+              { code: 'g', property: [{ code: 'unit', valueCode: 'g' }] },
+              { code: 'otherOnly', property: [{ code: 'other', valueString: 'x' }] },
+              { code: 'none' }
+            ]
+          }));
+        });
+        const codes = set => ['mg', 'g', 'otherOnly', 'none'].filter(c => set.findConceptByCode(c));
+
+        test('exists is a supported operator on a defined property', async () => {
+          expect(await sparseProvider.doesFilter('unit', 'exists', 'true')).toBe(true);
+        });
+
+        test('exists true selects the concepts that have a value', async () => {
+          expect(codes(await sparseProvider.filter(filterContext, true, 'unit', 'exists', 'true'))).toEqual(['mg', 'g']);
+        });
+
+        test('exists false selects the concepts that have no value, with or without a property element', async () => {
+          expect(codes(await sparseProvider.filter(filterContext, true, 'unit', 'exists', 'false'))).toEqual(['otherOnly', 'none']);
+        });
+
+        test('not-in includes concepts that have no property element at all', async () => {
+          expect(codes(await sparseProvider.filter(filterContext, true, 'unit', 'not-in', 'mg'))).toEqual(['g', 'otherOnly', 'none']);
         });
       });
 

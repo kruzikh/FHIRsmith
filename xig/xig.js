@@ -13,15 +13,18 @@ const cron = require('node-cron');
 const sqlite3 = require('sqlite3').verbose();
 const { EventEmitter } = require('events');
 const zlib = require('zlib');
-const htmlServer = require('../library/html-server');
-const folders = require('../library/folder-setup');
+const htmlServer = require('../library/html/html-server');
+const folders = require('../library/server/folder-setup');
 const escape = require('escape-html');
-const { guarded } = require('../library/sqlite-utilities');
-const { SqlitePool } = require('../library/sqlite-pool');
+const { guarded } = require('../library/sql/sqlite-utilities');
+const { SqlitePool } = require('../library/sql/sqlite-pool');
 
-const Logger = require('../library/logger');
-const {describeCron} = require("../library/cron-utilities");
-const {tokenMatches, tokenConfigured} = require('../library/request-token');
+const Logger = require('../library/server/logger');
+const {describeCron} = require("../library/utils/cron-utilities");
+const rateLimit = require('express-rate-limit');
+const auth = require('../library/security/auth');
+const parse5 = require('parse5');
+const { checkNarrative } = require('../library/fhir/narrative-check');
 const xigLog = Logger.getInstance().child({ module: 'xig' });
 
 const router = express.Router();
@@ -40,6 +43,106 @@ const PAGE_SIZE = 200;
 // Resources bigger than this (uncompressed JSON) are not shown inline on their page - building
 // and rendering them blocks the server - but they are available as JSON (_fmt=json)
 const MAX_INLINE_RESOURCE = 1024 * 1024;
+
+// ---- What a list's filter costs, kept ----
+//
+// A list page runs about ten whole-table queries that are the same for every page of the list:
+// the count, and the summary's counts by version, authority and realm. A crawler paging through
+// the lists (npm.fhir.org, 2026-11: 770,000 list requests in two days, for 237,000 different
+// filters) ran them all again for every page. So they are kept, per filter, for as long as the
+// database is (the nightly update replaces it), up to xig.listCacheMB of them (default
+// LIST_CACHE_MB), the least recently used going first. Kept as promises, so requests for the same
+// filter at the same time share the queries; one that fails isn't kept.
+const LIST_CACHE_MB = 32;
+
+class ListCache {
+  constructor(maxBytes) {
+    this.maxBytes = maxBytes; // a function: the setting can change (tests)
+    this.bytes = 0;
+    this.entries = new Map(); // key -> { value: Promise, bytes }, least recently used first
+    this.db = null;
+  }
+
+  // the value for key, from build() the first time; sizeOf(value) is about how many bytes it holds
+  get(key, build, sizeOf) {
+    if (this.db !== xigDb) {
+      this.clear();
+      this.db = xigDb;
+    }
+    let entry = this.entries.get(key);
+    if (entry) {
+      this.entries.delete(key);
+      this.entries.set(key, entry);
+      return entry.value;
+    }
+    entry = { value: null, bytes: 0 };
+    entry.value = Promise.resolve().then(build).then(value => {
+      if (this.entries.get(key) === entry) {
+        entry.bytes = key.length * 2 + sizeOf(value);
+        this.bytes += entry.bytes;
+        this.trim();
+      }
+      return value;
+    }, error => {
+      if (this.entries.get(key) === entry) {
+        this.entries.delete(key);
+      }
+      throw error;
+    });
+    this.entries.set(key, entry);
+    return entry.value;
+  }
+
+  trim() {
+    const max = this.maxBytes();
+    for (const [key, entry] of this.entries) {
+      if (this.bytes <= max) {
+        break;
+      }
+      this.entries.delete(key);
+      this.bytes -= entry.bytes;
+    }
+  }
+
+  clear() {
+    this.entries.clear();
+    this.bytes = 0;
+  }
+}
+
+const listCache = new ListCache(() => {
+  const mb = xigSettings && xigSettings.listCacheMB;
+  return (typeof mb === 'number' && mb >= 0 ? mb : LIST_CACHE_MB) * 1024 * 1024;
+});
+
+// A list's filter, as a key: everything that chooses the rows, but not which page of them
+function filterKey(queryParams) {
+  const { ver, auth, realm, type, rt, text, pkg, onlyUsed } = queryParams;
+  return JSON.stringify([ver, auth, realm, type, rt, text, pkg, onlyUsed]);
+}
+
+// ---- When the client has gone ----
+//
+// nginx gives up on a request whose client has gone (a 499) and closes the connection to us. A
+// list page's queries take a while, and when a crawler gave up on thousands of them
+// (npm.fhir.org, 2026-11: 1,000-3,000 a minute) the server ran them all anyway, queued for a
+// database connection, holding their results and pages until the heap's collections stopped the
+// event loop for seconds at a time. So a list stops between its steps once no one is waiting.
+class ClientGone extends Error {
+  constructor() {
+    super('client gone');
+  }
+}
+
+function clientGone(req, res) {
+  return !!((res && res.destroyed) || (req && req.socket && req.socket.destroyed));
+}
+
+function checkClient(req, res) {
+  if (clientGone(req, res)) {
+    throw new ClientGone();
+  }
+}
 
 // Request tracking
 let requestStats = {
@@ -381,8 +484,10 @@ function hasTerminologySource(sourceCode) {
 // Resource List Table Functions
 
 // Start / Prev / Next links for a list of count rows shown PAGE_SIZE at a time from offset.
-// urlFor(offset) gives the link to the page starting at offset. Nothing when it fits on one page
-function buildPager(count, offset, urlFor) {
+// urlFor(offset) gives the link to the page starting at offset. Nothing when it fits on one page.
+// loginUrlFor, for someone not logged in who may see only the first page: url -> the login page
+// that comes back to it, for the Next link
+function buildPager(count, offset, urlFor, loginUrlFor = null) {
   if (count <= PAGE_SIZE) {
     return '';
   }
@@ -396,17 +501,74 @@ function buildPager(count, offset, urlFor) {
   }
   html += `<b>Rows ${offset} - ${Math.min(offset + PAGE_SIZE, count)} of ${count.toLocaleString()}</b>`;
   if (offset + PAGE_SIZE < count) {
-    html += ` <a href="${escape(urlFor(offset + PAGE_SIZE))}">Next</a>`;
+    if (loginUrlFor) {
+      html += ` <a href="${escape(loginUrlFor(urlFor(offset + PAGE_SIZE)))}">Next (log in)</a>`;
+    } else {
+      html += ` <a href="${escape(urlFor(offset + PAGE_SIZE))}">Next</a>`;
+    }
   }
   html += '</p>';
   return html;
 }
 
-function buildPaginationControls(count, offset, baseUrl, queryParams) {
+function buildPaginationControls(count, offset, baseUrl, queryParams, loginUrlFor = null) {
   return buildPager(count, offset, o => {
     const params = { ...queryParams, offset: o ? o.toString() : '' };
     return buildPaginationUrl(baseUrl, params);
-  });
+  }, loginUrlFor);
+}
+
+// Is a list filtered (anything that chooses its rows, not just the page)? Someone not logged in
+// sees only the first page of a filtered list, when auth.loginForExpensive is on: a crawler on
+// 78,000 addresses paged through every combination of the filters (npm.fhir.org, 2026-11)
+// ---- Filter values the XIG doesn't have ----
+//
+// A crawler on npm.fhir.org (2026-11) asked for lists with misspelt resource types
+// (rt=Iemunization, Immunizatign, ... 153 different values in 10 minutes): each a list the cache
+// hadn't seen, so each one counted and queried from scratch. A value that isn't one the XIG has
+// can't match anything, so the database isn't asked.
+
+// the list types (?type=): newCache.maps.types
+const LIST_TYPES = ['rp', 'dp', 'ext', 'lm', 'cs', 'vs', 'cm'];
+// the sets an rt can come from, depending on the type; a value from any of them is accepted
+// whatever the type (a link made for one type keeps its rt when the type is changed)
+const RT_SETS = ['resourceTypes', 'profileResources', 'profileTypes', 'extensionContexts', 'txSources'];
+
+/**
+ * The first filter value of the list (ver, type, realm, auth, rt) that the XIG doesn't have, as
+ * {name, value}, or null when they are all ones it has (or the values aren't loaded yet: then
+ * nothing is refused). text, pkg and onlyUsed are searched, not looked up, so are never illegal
+ * @param {Object} queryParams
+ */
+function illegalFilter(queryParams) {
+  if (!configCache.loaded) {
+    return null;
+  }
+  // known, or a set not loaded (an older database doesn't have every one)
+  const known = (table, value) => !configCache.maps[table] || hasCachedValue(table, value);
+  const checks = [
+    ['ver', v => VERSION_COLUMNS.includes(v)],
+    ['type', v => LIST_TYPES.includes(v)],
+    ['realm', v => known('realms', v)],
+    ['auth', v => known('authorities', v)],
+    ['rt', v => {
+      const sets = RT_SETS.filter(t => configCache.maps[t]);
+      return sets.length === 0 || sets.some(t => hasCachedValue(t, v));
+    }]
+  ];
+  for (const [name, ok] of checks) {
+    const value = queryValue(queryParams[name]);
+    if (value && !ok(value)) {
+      return { name, value };
+    }
+  }
+  return null;
+}
+
+const FILTER_NAMES = { ver: 'FHIR version', type: 'list type', realm: 'realm', auth: 'authority', rt: 'resource type' };
+
+function isFiltered(queryParams) {
+  return ['ver', 'auth', 'realm', 'type', 'rt', 'text', 'pkg', 'onlyUsed'].some(k => queryParams[k]);
 }
 
 // An offset from the request: a whole number, 0 or more
@@ -433,8 +595,12 @@ function buildPageLinks(count, offset, urlFor) {
   return links.join(', ');
 }
 
-// How many resources the list's filter matches
+// How many resources the list's filter matches (kept: listCache)
 function countResources(queryParams) {
+  return listCache.get('count ' + filterKey(queryParams), () => queryResourceCount(queryParams), () => 16);
+}
+
+function queryResourceCount(queryParams) {
   const { query, params } = buildSecureResourceCountQuery(queryParams);
   return new Promise((resolve, reject) => {
     if (!xigDb) {
@@ -499,7 +665,7 @@ function renderExtension(details) {
   }
 }
 
-async function buildResourceTable(queryParams, resourceCount, offset = 0) {
+async function buildResourceTable(queryParams, resourceCount, offset = 0, loginUrlFor = null) {
   if (!xigDb || resourceCount === 0) {
     return '<p>No resources to display.</p>';
   }
@@ -509,7 +675,7 @@ async function buildResourceTable(queryParams, resourceCount, offset = 0) {
 
   try {
     // Add pagination controls
-    parts.push(buildPaginationControls(resourceCount, offset, '/xig', queryParams));
+    parts.push(buildPaginationControls(resourceCount, offset, '/xig', queryParams, loginUrlFor));
 
     // Get resource data with pagination
     const { query: resourceQuery, params: qp } = buildSecureResourceQuery(queryParams, offset, PAGE_SIZE);
@@ -857,121 +1023,121 @@ async function buildResourceCsv(queryParams, offset = 0) {
 
 // Summary Statistics Functions
 
+// The counts by version, authority and realm above a list (kept: listCache). The same for every
+// page of the list: its links go to the first page of the narrower list
 async function buildSummaryStats(queryParams, baseUrl) {
+  if (!xigDb) {
+    return '<p class="text-warning">Database not available for summary statistics</p>';
+  }
+  try {
+    return await listCache.get(`summary ${baseUrl} ${filterKey(queryParams)}`,
+      () => querySummaryStats(queryParams, baseUrl), html => html.length * 2);
+  } catch (error) {
+    xigLog.error(`Error building summary statistics: ${error.message}`);
+    return `<p class="text-warning">Error loading summary statistics: ${escape(error.message)}</p>`;
+  }
+}
+
+async function querySummaryStats(queryParams, baseUrl) {
   const { ver, auth, realm } = queryParams;
   const { where, params } = buildResourceFilter(queryParams);
   let html = '';
 
-  if (!xigDb) {
-    return '<p class="text-warning">Database not available for summary statistics</p>';
-  }
+  html += '<div style="background-color:rgb(254, 250, 198); border: 1px black solid; padding: 6px; font-size: 12px; font-family: verdana;">';
+  // Version breakdown (only if no version filter is applied)
+  if (!ver || ver === '') {
+    html += '<p><strong>By Version</strong></p>';
+    html += '<ul style="columns: 4; -webkit-columns: 4; -moz-columns: 4">';
 
-  try {
-    html += '<div style="background-color:rgb(254, 250, 198); border: 1px black solid; padding: 6px; font-size: 12px; font-family: verdana;">';
-    // Version breakdown (only if no version filter is applied)
-    if (!ver || ver === '') {
-      html += '<p><strong>By Version</strong></p>';
-      html += '<ul style="columns: 4; -webkit-columns: 4; -moz-columns: 4">';
-
-      const versions = getCachedSet('versions');
-      for (const version of versions) {
-        try {
-          if (!VERSION_COLUMNS.includes(version)) {
-            continue; // a column name, so only one of the known ones
-          }
-          const sql = `SELECT COUNT(*) as count FROM Resources ${where} AND ${version} = 1`;
-
-          const count = await new Promise((resolve, reject) => {
-            xigDb.get(sql, params, guarded(reject, (err, row) => {
-              if (err) reject(err);
-              else resolve(row ? row.count : 0);
-            }));
-          });
-
-          const linkUrl = buildVersionLinkUrl(baseUrl, queryParams, version);
-          html += `<li><a href="${linkUrl}">${escape(version)}</a>: ${count.toLocaleString()}</li>`;
-        } catch (error) {
-          html += `<li>${escape(version)}: Error</li>`;
-        }
+    const versions = getCachedSet('versions');
+    for (const version of versions) {
+      if (!VERSION_COLUMNS.includes(version)) {
+        continue; // a column name, so only one of the known ones
       }
-      html += '</ul>';
-    }
+      const sql = `SELECT COUNT(*) as count FROM Resources ${where} AND ${version} = 1`;
 
-    // Authority breakdown (only if no authority filter is applied)
-    if (!auth || auth === '') {
-      html += '<p><strong>By Authority</strong></p>';
-      html += '<ul style="columns: 4; -webkit-columns: 4; -moz-columns: 4">';
-
-      const sql = `SELECT Authority, COUNT(*) as count FROM Resources ${where} GROUP BY Authority ORDER BY Authority`;
-
-      const authorityResults = await new Promise((resolve, reject) => {
-        xigDb.all(sql, params, guarded(reject, (err, rows) => {
+      const count = await new Promise((resolve, reject) => {
+        xigDb.get(sql, params, guarded(reject, (err, row) => {
           if (err) reject(err);
-          else resolve(rows || []);
+          else resolve(row ? row.count : 0);
         }));
       });
 
-      authorityResults.forEach(row => {
-        const authority = row.Authority;
-        const count = row.count;
-
-        if (!authority || authority === '') {
-          html += `<li>none: ${count.toLocaleString()}</li>`;
-        } else {
-          const linkUrl = buildAuthorityLinkUrl(baseUrl, queryParams, authority);
-          html += `<li><a href="${linkUrl}">${escape(authority)}</a>: ${count.toLocaleString()}</li>`;
-        }
-      });
-      html += '</ul>';
+      const linkUrl = buildVersionLinkUrl(baseUrl, queryParams, version);
+      html += `<li><a href="${linkUrl}">${escape(version)}</a>: ${count.toLocaleString()}</li>`;
     }
-
-    // Realm breakdown (only if no realm filter is applied)
-    if (!realm || realm === '') {
-      html += '<p><strong>By Realm</strong></p>';
-      html += '<ul style="columns: 4; -webkit-columns: 4; -moz-columns: 4">';
-
-      const sql = `SELECT Realm, COUNT(*) as count FROM Resources ${where} GROUP BY Realm ORDER BY Realm`;
-
-      const realmResults = await new Promise((resolve, reject) => {
-        xigDb.all(sql, params, guarded(reject, (err, rows) => {
-          if (err) reject(err);
-          else resolve(rows || []);
-        }));
-      });
-
-      var c = 0;
-      realmResults.forEach(row => {
-        const realmCode = row.Realm;
-        const count = row.count;
-
-        if (!realmCode || realmCode === '') {
-          html += `<li>none: ${count.toLocaleString()}</li>`;
-        } else  if (realmCode.length > 3) {
-          c++;
-        } else {
-          const linkUrl = buildRealmLinkUrl(baseUrl, queryParams, realmCode);
-          html += `<li><a href="${linkUrl}">${escape(realmCode)}</a>: ${count.toLocaleString()}</li>`;
-        }
-      });
-      if (c > 0) {
-        html += `<li>other: ${c}</li>`;
-      }
-      html += '</ul>';
-    }
-    html += '</div><p>&nbsp;</p>';
-
-  } catch (error) {
-    console.error(error);
-    xigLog.error(`Error building summary stats: ${error.message}`);
-    html += `<p class="text-warning">Error loading summary statistics: ${escape(error.message)}</p>`;
+    html += '</ul>';
   }
+
+  // Authority breakdown (only if no authority filter is applied)
+  if (!auth || auth === '') {
+    html += '<p><strong>By Authority</strong></p>';
+    html += '<ul style="columns: 4; -webkit-columns: 4; -moz-columns: 4">';
+
+    const sql = `SELECT Authority, COUNT(*) as count FROM Resources ${where} GROUP BY Authority ORDER BY Authority`;
+
+    const authorityResults = await new Promise((resolve, reject) => {
+      xigDb.all(sql, params, guarded(reject, (err, rows) => {
+        if (err) reject(err);
+        else resolve(rows || []);
+      }));
+    });
+
+    authorityResults.forEach(row => {
+      const authority = row.Authority;
+      const count = row.count;
+
+      if (!authority || authority === '') {
+        html += `<li>none: ${count.toLocaleString()}</li>`;
+      } else {
+        const linkUrl = buildAuthorityLinkUrl(baseUrl, queryParams, authority);
+        html += `<li><a href="${linkUrl}">${escape(authority)}</a>: ${count.toLocaleString()}</li>`;
+      }
+    });
+    html += '</ul>';
+  }
+
+  // Realm breakdown (only if no realm filter is applied)
+  if (!realm || realm === '') {
+    html += '<p><strong>By Realm</strong></p>';
+    html += '<ul style="columns: 4; -webkit-columns: 4; -moz-columns: 4">';
+
+    const sql = `SELECT Realm, COUNT(*) as count FROM Resources ${where} GROUP BY Realm ORDER BY Realm`;
+
+    const realmResults = await new Promise((resolve, reject) => {
+      xigDb.all(sql, params, guarded(reject, (err, rows) => {
+        if (err) reject(err);
+        else resolve(rows || []);
+      }));
+    });
+
+    var c = 0;
+    realmResults.forEach(row => {
+      const realmCode = row.Realm;
+      const count = row.count;
+
+      if (!realmCode || realmCode === '') {
+        html += `<li>none: ${count.toLocaleString()}</li>`;
+      } else  if (realmCode.length > 3) {
+        c++;
+      } else {
+        const linkUrl = buildRealmLinkUrl(baseUrl, queryParams, realmCode);
+        html += `<li><a href="${linkUrl}">${escape(realmCode)}</a>: ${count.toLocaleString()}</li>`;
+      }
+    });
+    if (c > 0) {
+      html += `<li>other: ${c}</li>`;
+    }
+    html += '</ul>';
+  }
+  html += '</div><p>&nbsp;</p>';
 
   return html;
 }
 
 // Helper functions to build links for summary stats
 function buildVersionLinkUrl(baseUrl, currentParams, version) {
-  const params = { ...currentParams, ver: version };
+  const params = { ...currentParams, ver: version, offset: '' };
   const queryString = Object.keys(params)
     .filter(key => params[key] && params[key] !== '')
     .map(key => `${key}=${encodeURIComponent(params[key])}`)
@@ -980,7 +1146,7 @@ function buildVersionLinkUrl(baseUrl, currentParams, version) {
 }
 
 function buildAuthorityLinkUrl(baseUrl, currentParams, authority) {
-  const params = { ...currentParams, auth: authority };
+  const params = { ...currentParams, auth: authority, offset: '' };
   const queryString = Object.keys(params)
     .filter(key => params[key] && params[key] !== '')
     .map(key => `${key}=${encodeURIComponent(params[key])}`)
@@ -989,7 +1155,7 @@ function buildAuthorityLinkUrl(baseUrl, currentParams, authority) {
 }
 
 function buildRealmLinkUrl(baseUrl, currentParams, realm) {
-  const params = { ...currentParams, realm: realm };
+  const params = { ...currentParams, realm: realm, offset: '' };
   const queryString = Object.keys(params)
     .filter(key => params[key] && params[key] !== '')
     .map(key => `${key}=${encodeURIComponent(params[key])}`)
@@ -999,7 +1165,29 @@ function buildRealmLinkUrl(baseUrl, currentParams, realm) {
 
 // Form Building Functions
 
+// The same few selects, with the same choices, are on every list page: each is built once for its
+// list of options (while that list is current: getCachedSet) and selected value
+const selectCache = new WeakMap(); // optionsList -> Map(name + selected -> html)
+const SELECT_CACHE_MAX = 1000; // per list: the selected value comes from the request
+
 function makeSelect(selectedValue, optionsList, name = 'rt') {
+  let byKey = selectCache.get(optionsList);
+  if (!byKey) {
+    byKey = new Map();
+    selectCache.set(optionsList, byKey);
+  }
+  const key = name + '\n' + (selectedValue || '');
+  let html = byKey.get(key);
+  if (html === undefined) {
+    html = buildSelect(selectedValue, optionsList, name);
+    if (byKey.size < SELECT_CACHE_MAX) {
+      byKey.set(key, html);
+    }
+  }
+  return html;
+}
+
+function buildSelect(selectedValue, optionsList, name) {
   let html = `<select name="${name}" size="1">`;
 
   // Add empty option
@@ -1209,9 +1397,12 @@ function buildPageHeading(queryParams) {
   return heading;
 }
 
+// A link that changes the filter: to the first page of the new list, so not with the offset (with
+// it, every page of every list linked to every page of every other: a crawler's endless supply)
 function buildBaseUrl(baseUrl, params, excludeParam) {
   const filteredParams = { ...params };
   delete filteredParams[excludeParam];
+  delete filteredParams.offset;
 
   const queryString = Object.keys(filteredParams)
     .filter(key => filteredParams[key] && filteredParams[key] !== '')
@@ -1351,10 +1542,18 @@ function buildControlPanel(baseUrl, queryParams) {
 
 // Cache Functions
 
+// A cached set's values, sorted (once per set: a new cache is new sets). Not to be changed
+const sortedSets = new WeakMap();
+
 function getCachedSet(tableName) {
   const cache = getCachedTable(tableName);
   if (cache instanceof Set) {
-    return Array.from(cache).sort(); // Sort for consistent order
+    let sorted = sortedSets.get(cache);
+    if (!sorted) {
+      sorted = Object.freeze(Array.from(cache).sort()); // Sort for consistent order
+      sortedSets.set(cache, sorted);
+    }
+    return sorted;
   }
   return [];
 }
@@ -1767,7 +1966,7 @@ function initializeDatabase() {
       return;
     }
 
-    // Several connections (library/sqlite-pool.js): one runs one query at a time, and a crawler
+    // Several connections (library/sql/sqlite-pool.js): one runs one query at a time, and a crawler
     // paging deep into the lists queued every XIG request behind its slow pages (npm.fhir.org)
     SqlitePool.open(XIG_DB_PATH, { size: xigSettings.connections }).then(async (pool) => {
       xigDb = pool;
@@ -1971,18 +2170,18 @@ function getDatabaseAgeInfo() {
   };
 }
 
-// The form on /xig/stats that starts an update (POST /xig/update), when an updateToken is configured
-function buildUpdateForm() {
-  if (!tokenConfigured(xigSettings.updateToken)) {
-    return '<p class="text-muted">An update can be started from here when an updateToken is set in the xig configuration.</p>';
+// The form on /xig/stats that starts an update (POST /xig/update), for the server's administrators
+function buildUpdateForm(req, res) {
+  const user = auth.currentUser(req);
+  if (!user || !user.isAdmin) {
+    return '<p class="text-muted">The server\'s administrators can start an update of the database from here.</p>';
   }
   let html = '<h4>Update the database now</h4>';
   html += '<form method="POST" action="/xig/update" class="mb-4">';
+  html += `<input type="hidden" name="_csrf" value="${escape(res.locals._csrf || '')}"/>`;
   html += '<p>Downloads the current database from fhir.org (about 3 GB) and switches to it. ';
   html += updateInProgress ? '<strong>An update is running now.</strong>' : 'It takes several minutes.';
   html += '</p>';
-  html += '<label for="xig-update-token">Update token</label> ';
-  html += '<input type="password" id="xig-update-token" name="token" required autocomplete="off" maxlength="200"> ';
   html += '<button type="submit" class="btn btn-primary">Start the update</button>';
   html += '</form>';
   return html;
@@ -2241,9 +2440,32 @@ router.get('/', async (req, res) => {
       // ── Format negotiation ──────────────────────────────────────
       const fmt = getRequestedFormat(req);
 
+      // a filter value the XIG doesn't have matches nothing: the database isn't asked
+      const illegal = illegalFilter(queryParams);
+      if (illegal) {
+        const message = `The XIG has no ${FILTER_NAMES[illegal.name]} '${illegal.value}' (${illegal.name})`;
+        res.status(404);
+        if (fmt === 'json' || fmt === 'csv') {
+          return res.type('application/json').send(JSON.stringify({ error: message }));
+        }
+        return res.send(renderPage('FHIR Resources',
+          `<div class="alert alert-warning">${escape(message)}. <a href="/xig">Start again</a></div>`));
+      }
+
+      // someone not logged in sees only the first page of a filtered list (auth.loginForExpensive)
+      const firstPageOnly = isFiltered(queryParams) && await auth.mustLogIn(req);
+      if (firstPageOnly && offset > 0) {
+        return auth.refuseAnonymous(req, res, 'xig-page', {
+          as: fmt === 'json' || fmt === 'csv' ? 'json' : 'html',
+          back: buildPaginationUrl('/xig', { ...queryParams, offset: '' })
+        });
+      }
+      const loginUrlFor = firstPageOnly ? (url => auth.loginUrl(req, url)) : null;
+
       if (fmt === 'json' || fmt === 'csv') {
         // One page at a time; the headers say how many there are and where the other pages are
         const total = await countResources(queryParams);
+        checkClient(req, res);
         res.setHeader('X-Total-Count', String(total));
         const links = buildPageLinks(total, offset, o => buildPaginationUrl('/xig',
           { ...queryParams, _fmt: req.query._fmt === fmt ? fmt : '', offset: o ? o.toString() : '' }));
@@ -2273,16 +2495,7 @@ router.get('/', async (req, res) => {
 
       try {
         if (xigDb) {
-          const {query: countQuery, params: countParams} = buildSecureResourceCountQuery(queryParams);
-          resourceCount = await new Promise((resolve, reject) => {
-            xigDb.get(countQuery, countParams, guarded(reject, (err, row) => {
-              if (err) {
-                reject(err);
-              } else {
-                resolve(row ? row.total : 0);
-              }
-            }));
-          });
+          resourceCount = await countResources(queryParams);
         }
       } catch (error) {
         countError = error.message;
@@ -2312,10 +2525,12 @@ router.get('/', async (req, res) => {
       const additionalForm = buildAdditionalForm(queryParams);
 
       // Build summary statistics
+      checkClient(req, res);
       const summaryStats = await buildSummaryStats(queryParams, '/xig');
 
       // Build resource table
-      const resourceTable = await buildResourceTable(queryParams, resourceCount, offset);
+      checkClient(req, res);
+      const resourceTable = await buildResourceTable(queryParams, resourceCount, offset, loginUrlFor);
 
       // Build content
       let content = controlPanel;
@@ -2328,11 +2543,15 @@ router.get('/', async (req, res) => {
       const stats = await gatherPageStatistics();
       stats.processingTime = Date.now() - startTime;
 
+      checkClient(req, res);
       const html = renderPage(title, content, stats);
       res.setHeader('Content-Type', 'text/html');
       res.send(html);
 
     } catch (error) {
+      if (error instanceof ClientGone) {
+        return; // nothing to send it to: the request log says '(client gone)'
+      }
       xigLog.error(`Error rendering resources page: ${error.message}`);
       htmlServer.sendErrorResponse(res, 'xig', error);
     }
@@ -2498,7 +2717,7 @@ router.get(/^\/sitemap-(\d+)\.xml\.gz$/, async (req, res) => {
 });
 
 // Stats endpoint
-router.get('/stats', async (req, res) => {
+router.get('/stats', ...auth.web, async (req, res) => {
   const start = Date.now();
   try {
 
@@ -2557,7 +2776,7 @@ router.get('/stats', async (req, res) => {
         introContent += `</div>`;
       }
 
-      const fullContent = introContent + content + buildUpdateForm();
+      const fullContent = introContent + content + buildUpdateForm(req, res);
 
       const stats = await gatherPageStatistics();
       stats.processingTime = Date.now() - startTime;
@@ -2987,8 +3206,15 @@ function formatMB(bytes) {
 
 function buildResourceNarrative(jsonData, packageObj) {
   let html = '<hr/><h3>Narrative</h3>';
-  if (jsonData.text && jsonData.text.div) {
-    let narrativeDiv = jsonData.text.div;
+  if (jsonData.text && typeof jsonData.text.div === 'string' && jsonData.text.div) {
+    // whoever published the package wrote it: not shown if it has active content (script,
+    // event handlers, forms...), and otherwise shown as its parsed tree written out again, never
+    // the string as it is (an unterminated tag would swallow the rest of the page)
+    const active = checkNarrative(jsonData.text.div);
+    if (active) {
+      return html + `<p style="color: maroon">The narrative is not shown: ${escape(active)}</p>`;
+    }
+    let narrativeDiv = parse5.serialize(parse5.parseFragment(jsonData.text.div));
 
     // Fix narrative links to be relative to the package canonical base
     if (packageObj && packageObj.Web) {
@@ -3047,11 +3273,13 @@ function fixNarrative(narrativeHtml, baseUrl) {
   }
 
   try {
+    // (the base is the package's own claim: it goes into an attribute, so it is escaped)
+    const base = escape(baseUrl);
     // Fix relative image sources (but not http/https/data: URLs)
-    let fixed = narrativeHtml.replace(/src="(?!http|https|data:|#)([^"]+)"/g, `src="${baseUrl}/$1"`);
+    let fixed = narrativeHtml.replace(/src="(?!http|https|data:|#)([^"]+)"/g, (m, rel) => `src="${base}/${rel}"`);
 
     // Fix relative links (but not http/https/data:/mailto:/# URLs)
-    fixed = fixed.replace(/href="(?!http|https|data:|mailto:|#)([^"]+)"/g, `href="${baseUrl}/$1"`);
+    fixed = fixed.replace(/href="(?!http|https|data:|mailto:|#)([^"]+)"/g, (m, rel) => `href="${base}/${rel}"`);
 
     return fixed;
   } catch (error) {
@@ -3101,45 +3329,74 @@ router.get('/cache', async (req, res) => {
   }
 });
 
-// POST /xig/update re-downloads the database (about 3 GB), so it needs the updateToken from
-// the xig config: in the x-update-token header, or (from the form on /xig/stats) in a
-// "token" form field. With no updateToken it is disabled.
+// POST /xig/update re-downloads the database (about 3 GB): for the server's administrators.
+// From the form on /xig/stats, logged in (with the CSRF token); from software, with an
+// administrator's API token (Authorization: Bearer).
 //
 // The form gets a page back straight away, while the update runs on (it takes minutes);
 // /xig/stats shows how it went. Other callers wait for the update and get JSON.
-router.post('/update', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
-  const fromForm = !!req.is('application/x-www-form-urlencoded');
-  const page = (status, alert, message) => {
-    const content = `<div class="alert alert-${alert}">${escape(message)}</div><p><a href="/xig/stats">Back to the status page</a></p>`;
-    res.status(status).setHeader('Content-Type', 'text/html');
-    res.send(renderPage('Update the XIG database', content));
+function updatePage(res, status, alert, message) {
+  const content = `<div class="alert alert-${alert}">${escape(message)}</div><p><a href="/xig/stats">Back to the status page</a></p>`;
+  res.status(status).setHeader('Content-Type', 'text/html');
+  res.send(renderPage('Update the XIG database', content));
+}
+
+// run a list of middleware in turn
+function inTurn(list) {
+  return (req, res, next) => {
+    let i = 0;
+    const step = (err) => {
+      if (err) {
+        return next(err);
+      }
+      const mw = list[i++];
+      if (!mw) {
+        return next();
+      }
+      try {
+        mw(req, res, step);
+      } catch (e) {
+        next(e);
+      }
+    };
+    step();
   };
-  const refuse = (message) => fromForm ? page(403, 'danger', message) : res.status(403).json({ status: 'ERROR', error: 'forbidden: ' + message });
+}
 
+const updateFromForm = inTurn([auth.sameOrigin, auth.session, express.urlencoded({ extended: false, limit: '2kb' }), auth.csrf,
+  auth.requirePage(u => u.isAdmin, (req, res, status, message) => updatePage(res, status, 'danger', message))]);
+const updateFromApi = auth.requireApi(p => p.isAdmin, (req, res, status, message) => {
+  if (status === 401) {
+    res.setHeader('WWW-Authenticate', 'Bearer');
+  }
+  res.status(status).json({ status: 'ERROR', error: (status === 401 ? 'unauthorized: ' : 'forbidden: ') + message });
+});
+
+router.post('/update', rateLimit(auth.credentialLimits()), (req, res, next) => {
+  if (!req.is('application/x-www-form-urlencoded')) {
+    return updateFromApi(req, res, next);
+  }
+  updateFromForm(req, res, (err) => {
+    if (err && typeof err.message === 'string' && err.message.startsWith('CSRF token')) {
+      return updatePage(res, 403, 'danger', 'The form has expired or did not come from this site - reload the status page and try again');
+    }
+    next(err);
+  });
+}, async (req, res) => {
+  const fromForm = !!req.is('application/x-www-form-urlencoded');
   try {
-    if (!tokenConfigured(xigSettings.updateToken)) {
-      refuse('no updateToken is configured, so this endpoint is disabled');
-      return;
-    }
-    const supplied = req.headers['x-update-token'] ?? req.body?.token;
-    if (!tokenMatches(xigSettings.updateToken, supplied)) {
-      xigLog.warn('Rejected /xig/update: missing or invalid token (from ' + req.ip + ')');
-      refuse('missing or invalid x-update-token');
-      return;
-    }
-
     if (fromForm) {
       if (updateInProgress) {
-        page(200, 'info', 'An update is already running. The status page shows how it is going.');
+        updatePage(res, 200, 'info', 'An update is already running. The status page shows how it is going.');
         return;
       }
-      xigLog.info('Manual update triggered from the status page');
+      xigLog.info(`Manual update started from the status page by ${req.user.login}`);
       updateXigDatabase().catch((err) => xigLog.error('XIG database update failed: ' + err.message));
-      page(202, 'success', 'The update has started. It takes several minutes; the status page shows how it is going.');
+      updatePage(res, 202, 'success', 'The update has started. It takes several minutes; the status page shows how it is going.');
       return;
     }
 
-    xigLog.info('Manual update triggered via API');
+    xigLog.info(`Manual update started via the API by ${req.user.login}`);
     await updateXigDatabase();
     res.json({
       status: 'SUCCESS',
@@ -3220,7 +3477,7 @@ function scheduledUpdatesBetween(since, now) {
  * @param dbModified - when the database file in use was written (ms), or null if there isn't one
  */
 function describeUpdates(history, {since, now, autoUpdate = true, dbModified = null}) {
-  const {localDateTime, formatSpan, formatBytes} = require('../library/daily-report');
+  const {localDateTime, formatSpan, formatBytes} = require('../library/server/daily-report');
   // just the time of day, unless it's more than a day before the report
   const time = (t) => now - t <= 24 * 60 * 60 * 1000 ? localDateTime(t).substring(11) : localDateTime(t);
   const at = (e) => (e.timestamp instanceof Date ? e.timestamp : new Date(e.timestamp)).getTime();
@@ -3296,7 +3553,7 @@ function describeUpdates(history, {since, now, autoUpdate = true, dbModified = n
  * was updated on schedule (it's downloaded afresh each day), and whether it can be read.
  */
 async function dailyReport({since, now}) {
-  const {plural} = require('../library/daily-report');
+  const {plural} = require('../library/server/daily-report');
   const sentences = [];
   if (globalStats) {
     const counts = globalStats.countsSince(since, now);
@@ -3343,6 +3600,10 @@ function shutdown() {
 module.exports = {
   router,
   SITEMAP_SIZE,
+  // the cached lookup sets (realms, resourceTypes, ...) as given, or none (null)
+  setConfigCacheForTests: (maps) => {
+    configCache = maps ? { loaded: true, lastUpdated: new Date(), maps } : { loaded: false, lastUpdated: null, maps: {} };
+  },
   setSitemapSizeForTests: (n) => { sitemapSize = n; sitemapCache = { db: null, boundaries: null, files: new Map() }; },
   setXigSettings,
   updateXigDatabase,
@@ -3406,6 +3667,7 @@ module.exports = {
 
   // SQL filter functions
   buildResourceFilter,
+  illegalFilter,
   buildSecureResourceQuery,
   buildSecureResourceCountQuery,
   hasTerminologySource,
@@ -3436,5 +3698,11 @@ module.exports = {
   cacheEmitter,
 
   // Tests only: use this database (and its counts) without downloading one
-  setDatabaseForTests: (db) => { xigDb = db; }
+  setDatabaseForTests: (db) => { xigDb = db; },
+  setStatsForTests: (stats) => { globalStats = stats; },
+  ListCache,
+  listCache,
+  filterKey,
+  clientGone,
+  isFiltered
 };

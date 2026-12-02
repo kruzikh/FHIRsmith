@@ -2,10 +2,10 @@ const fs = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
 const yaml = require('yaml'); // npm install yaml
-const { PackageManager, PackageContentLoader } = require('../library/package-manager');
-const { FolderContentLoader, FileContentLoader } = require('../library/folder-content-loader');
+const { PackageManager, PackageContentLoader } = require('../library/fhir/package-manager');
+const { FolderContentLoader, FileContentLoader } = require('../library/fhir/folder-content-loader');
 const { CodeSystem } = require("./library/codesystem");
-const { assertNoActiveContent } = require('../library/narrative-check');
+const { assertNoActiveContent } = require('../library/fhir/narrative-check');
 const {CountryCodeFactoryProvider} = require("./cs/cs-country");
 const {Iso4217FactoryProvider} = require("./cs/cs-currency");
 const {AreaCodeFactoryProvider} = require("./cs/cs-areacode");
@@ -30,13 +30,13 @@ const {ICD11ServicesFactory} = require("./cs/cs-icd11");
 const {PackageValueSetProvider} = require("./vs/vs-package");
 const {PackageConceptMapProvider} = require("./cm/cm-package");
 const {IETFLanguageCodeFactory} = require("./cs/cs-lang");
-const {LanguageDefinitions} = require("../library/languages");
-const {VersionUtilities} = require("../library/version-utilities");
+const {LanguageDefinitions} = require("../library/i18n/languages");
+const {VersionUtilities} = require("../library/fhir/version-utilities");
 const {ListCodeSystemProvider} = require("./cs/cs-provider-list");
 const { Provider, CodeSystemMap } = require("./provider");
-const {I18nSupport} = require("../library/i18nsupport");
-const folders = require('../library/folder-setup');
-const memoryGuard = require('../library/memory-guard');
+const {I18nSupport} = require("../library/i18n/i18nsupport");
+const folders = require('../library/server/folder-setup');
+const memoryGuard = require('../library/monitor/memory-guard');
 const {VSACValueSetProvider} = require("./vs/vs-vsac");
 const { OCLCodeSystemProvider, OCLSourceCodeSystemFactory } = require('./ocl/cs-ocl');
 const { OCLValueSetProvider } = require('./ocl/vs-ocl');
@@ -79,6 +79,13 @@ async function folderSize(dir) {
  * based on the stated FHIR version, and the other (optional) context information
  *
  */
+// the code system each sqlite-v2 source type's file must hold (loadSqliteV2)
+const SQLITE_V2_SYSTEMS = {
+  'snomed-v2': 'http://snomed.info/sct',
+  'loinc-v2': 'http://loinc.org',
+  'rxnorm-v2': 'http://www.nlm.nih.gov/research/umls/rxnorm'
+};
+
 class Library {
   /**
    * {Map<String, CodeSystemFactoryProvider>} A list of code system factories that contains all the preloaded native code systems
@@ -143,6 +150,16 @@ class Library {
   lastTime = null;
   totalDownloaded = 0;
   vsacCfg = undefined;
+
+  /**
+   * {Object[]} modules.rest.endpoints (set by tx.js): a rest endpoint whose txServer (in its
+   * initialSettings) is a tx endpoint's path is published by that tx endpoint (restSetsFor);
+   * restDatabasesDir: where their relative SQLite files are; restDatabases: open databases to
+   * use instead, by rest endpoint path (tests)
+   */
+  restEndpoints = [];
+  restDatabasesDir = null;
+  restDatabases = null;
   /**
    * {string|null} with several processes on one data directory (cluster.md), a name every
    * process in the cluster shares (the master's role): the folder-source-* caches are the
@@ -250,6 +267,8 @@ class Library {
     this.valueSetProviders = [];
     this.conceptMapProviders = [];
     this.oclProviderSets = new Map();
+    // rest endpoints' terminology (restSetsFor), by rest endpoint path
+    this.restProviderSets = new Map();
     this.oclConfig = {};
     this.ignored = new Set();
 
@@ -493,6 +512,12 @@ class Library {
         await this.loadIcd11(details, isDefault, mode);
         break;
 
+      case 'snomed-v2':
+      case 'loinc-v2':
+      case 'rxnorm-v2':
+        await this.loadSqliteV2(type, details, isDefault, mode);
+        break;
+
       case 'npm':
         await this.loadNpm(packageManager, details, isDefault, mode, false);
         break;
@@ -520,6 +545,10 @@ class Library {
       case 'file':
         await this.loadFile(details, isDefault, mode);
         break;
+
+      case 'rest':
+        throw new Error(`The library source '${type}:${details}' is no longer used: a rest endpoint's terminology is published by the tx endpoint ` +
+          'that is its txServer (its initialSettings.txServer in modules.rest.endpoints), without anything in the library. Take it out of the library');
 
       default:
         throw new Error(`Unknown source type: ${type}`);
@@ -636,11 +665,65 @@ class Library {
         this.valueSetProviders.push(providerSet.valueSetProvider);
         providerSet.vsRegistered = true;
       }
+      // Load the value sets now, as the library loads, not on the first request: that reads
+      // every cached compose (thousands of files) and, but in a cluster follower, lists the
+      // collections from OCL - a minute or more, during which the first requests for OCL value
+      // sets went to OCL themselves and timed out. A failure here isn't fatal: the provider is
+      // initialized again on demand, as before
+      if (!providerSet.vsInitialized) {
+        const started = Date.now();
+        try {
+          await providerSet.valueSetProvider.initialize();
+          providerSet.vsInitialized = true;
+          this.log.info(`OCL value sets loaded at startup in ${((Date.now() - started) / 1000).toFixed(1)}s`);
+        } catch (error) {
+          this.log.warn(`OCL value sets not loaded at startup (they will be on first use): ${error.message}`);
+        }
+      }
       if (!providerSet.cmRegistered) {
         this.conceptMapProviders.push(providerSet.conceptMapProvider);
         providerSet.cmRegistered = true;
       }
     }
+  }
+
+  /**
+   * The rest module endpoints a tx endpoint publishes: those whose txServer (their
+   * initialSettings.txServer) is the tx endpoint's path. Each one's CodeSystems, ValueSets and
+   * ConceptMaps, read from its database (tx/rest/rest-source.js), take precedence over those
+   * from anywhere else, on that tx endpoint only. Their id space is from the rest endpoint's
+   * path (rest.fhir.r4 for /fhir/r4), so nothing has to name it.
+   *
+   * @param {string} txPath - the tx endpoint's path (/tx/r4)
+   * @returns {Object[]} the provider sets (restProviders), made once for each rest endpoint
+   */
+  restSetsFor(txPath) {
+    const want = restPathKey(txPath);
+    const sets = [];
+    for (const ep of this.restEndpoints || []) {
+      const txServer = ep && ep.initialSettings ? ep.initialSettings.txServer : null;
+      // (only a path on this server: a URL is another server's, even if it is this one's address)
+      if (typeof txServer !== 'string' || !txServer.trim().startsWith('/') || restPathKey(txServer) !== want || !ep.path || !ep.database) {
+        continue;
+      }
+      const key = restPathKey(ep.path);
+      let set = this.restProviderSets.get(key);
+      if (!set) {
+        const { restProviders, restSpaceId } = require('./rest/rest-source');
+        set = restProviders(key, this.restEndpoints, { databasesDir: this.restDatabasesDir, log: this.log, db: this.restDatabases && this.restDatabases[key], txServer: want });
+        let spaceId = restSpaceId(key);
+        while (this.#givenPrefixes.has(spaceId)) {
+          spaceId += '.rest';
+        }
+        for (const provider of [set.codeSystems, set.valueSets, set.conceptMaps]) {
+          provider.assignIds(spaceId);
+        }
+        this.restProviderSets.set(key, set);
+        this.log.info(`${txPath} publishes the terminology of the rest endpoint ${key} (its txServer), as ${spaceId}-*`);
+      }
+      sets.push(set);
+    }
+    return sets;
   }
 
   async loadInternal(details, isDefault, mode) {
@@ -700,8 +783,14 @@ class Library {
         break;
       }
       case "vsac" : {
+        // vsacCfg.enabled: false - this server doesn't load VSAC, though its library names it
+        // (a library shared with servers that do, tx.fhir.org.yml say)
+        if (this.vsacCfg && this.vsacCfg.enabled === false) {
+          this.log.info(`${"".padStart(6)}${"vsac".padEnd(50)}${"not loaded".padEnd(62)}(modules.tx.vsacCfg.enabled is false)`);
+          break;
+        }
         if (!this.vsacCfg || !this.vsacCfg.apiKey) {
-          throw new Error("Unable to load VSAC provider unless vsacCfg is provided in the configuration");
+          throw new Error("Unable to load VSAC provider unless vsacCfg (with an apiKey) is provided in the configuration - or vsacCfg.enabled is false, so that it isn't loaded");
         }
         let vsac = new VSACValueSetProvider(this.vsacCfg, this.stats);
         // Intentionally not awaited: initialize() might run a full VSAC sync on first load,
@@ -1033,6 +1122,27 @@ class Library {
     const filePath = this.#resolveLocalSourcePath(details);
     const cacheSubdir = await this.#prepareLocalSourceCache(filePath, dir => new FileContentLoader(filePath, dir));
     await this.#loadLocalSource(new FileContentLoader(filePath, cacheSubdir));
+  }
+
+  /**
+   * A SNOMED CT, LOINC or RxNorm file in the sqlite-v2 format (tx/sqlite-v2; source syntax
+   * `snomed-v2:<file>`, `loinc-v2:<file>`, `rxnorm-v2:<file>`, with `!` as for the other types).
+   * Opt-in: the engine (and its roaring dependency) is required only when a library names such a
+   * file. The file is opened read-only, so tx-workers in a cluster load the same line as the master.
+   */
+  async loadSqliteV2(type, details, isDefault, mode) {
+    const fn = await this.getOrDownloadFile(details);
+    if (mode !== "cs") {
+      return;
+    }
+    const { loadSqliteV2Factory } = require('./sqlite-v2');
+    const factory = await loadSqliteV2Factory(this.i18n, fn);
+    const expected = SQLITE_V2_SYSTEMS[type];
+    if (factory.system() !== expected) {
+      throw new Error(`${type}:${details}: the file holds ${factory.system()}, not ${expected}`);
+    }
+    this.registerProvider(fn, factory, isDefault);
+    this.#syndicateBinary(type, fn, factory);
   }
 
   /**
@@ -1487,9 +1597,11 @@ class Library {
     }
 
 
-    provider.codeSystemProviders = this.codeSystemProviders;
+    // the rest endpoints whose txServer this endpoint is: their terminology, here only
+    const rest = path ? this.restSetsFor(path) : [];
+    provider.codeSystemProviders = rest.length ? [...this.codeSystemProviders, ...rest.map(r => r.codeSystems)] : this.codeSystemProviders;
     provider.context = context;
-    for (const cp of this.codeSystemProviders) {
+    for (const cp of provider.codeSystemProviders) {
       const csList = await cp.listCodeSystems(fhirVersion, context);
       for (const cs of csList) {
         provider.addCodeSystem(cs);
@@ -1509,9 +1621,15 @@ class Library {
     provider.externalSources = this.externalSources;
 
 
-    // Now add the existing value set providers after the FHIR core packages
-    provider.valueSetProviders.push(...this.valueSetProviders);
-    provider.conceptMapProviders.push(...this.conceptMapProviders);
+    // Now add the existing value set providers after the FHIR core packages - but those that
+    // take precedence (a rest endpoint's) before everything
+    const first = (p) => !!p.takesPrecedence;
+    const valueSetProviders = [...this.valueSetProviders, ...rest.map(r => r.valueSets)];
+    const conceptMapProviders = [...this.conceptMapProviders, ...rest.map(r => r.conceptMaps)];
+    provider.valueSetProviders.unshift(...valueSetProviders.filter(first));
+    provider.valueSetProviders.push(...valueSetProviders.filter(p => !first(p)));
+    provider.conceptMapProviders.unshift(...conceptMapProviders.filter(first));
+    provider.conceptMapProviders.push(...conceptMapProviders.filter(p => !first(p)));
     await provider.applyTHOPrecedence();
 
     // bind UCUM common value set
@@ -1581,8 +1699,18 @@ class Library {
     for (let cmp of this.conceptMapProviders) {
       cmp.close();
     }
+    for (const set of this.restProviderSets.values()) {
+      for (const p of [set.codeSystems, set.valueSets, set.conceptMaps]) {
+        p.close();
+      }
+    }
   }
 
+}
+
+// a path, as rest endpoints and tx endpoints are compared: no trailing slash
+function restPathKey(p) {
+  return String(p || '').trim().replace(/\/+$/, '');
 }
 
 module.exports = { Library };

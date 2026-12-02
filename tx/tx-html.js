@@ -5,11 +5,12 @@
 //
 
 const path = require('path');
-const htmlServer = require('../library/html-server');
-const Logger = require('../library/logger');
+const htmlServer = require('../library/html/html-server');
+const Logger = require('../library/server/logger');
 const packageJson = require("../package.json");
 const escape = require('escape-html');
-const { checkResourceNarratives } = require('../library/narrative-check');
+const { checkResourceNarratives } = require('../library/fhir/narrative-check');
+const parse5 = require('parse5');
 const {ExpandWorker} = require("./workers/expand");
 const ValueSet = require("./library/valueset");
 const {CodeSystemXML} = require("./xml/codesystem-xml");
@@ -27,6 +28,12 @@ const txOpenApi = require("./openapi");
 const txHtmlLog = Logger.getInstance().child({ module: 'tx-html' });
 
 const TEMPLATE_PATH = path.join(__dirname, 'html', 'tx-template.html');
+
+// A resource shown in a list of search results shows at most this many of its codes (a code
+// system's concepts, a value set's codes on each include, a concept map's elements), with a link
+// to its own page: a search for "icd-10" listed six whole code systems, a thousand concepts each,
+// a 2 MB page (tx-dev.fhir.org, 2026-11)
+const MAX_CODES_IN_BUNDLE = 20;
 
 // Search parameters for the search form
 const SEARCH_PARAMS = [
@@ -170,83 +177,29 @@ function setSyndicationFeed(enabled) {
 }
 
 /**
- * Highlight a YAML document for display.
+ * JSON, XML or YAML source on a page, as a <pre><code class="language-..."> block: the browser
+ * highlights it (static/assets/js/prism.js), and without JavaScript it is the same text, plain.
  *
- * Deliberately line-oriented and modest: this is the operator's own source file, not a
- * general YAML parser, and it has to survive anything a hand-edited file contains without
- * ever emitting the file's bytes unescaped. Each line is split into its parts FIRST and
- * every part is escaped before any markup goes near it, so no amount of angle brackets or
- * ampersands in a value can break out.
+ * @param {string} language 'json', 'markup' (Prism's name for XML) or 'yaml'
+ * @param {string} text the source, unescaped
  */
-function highlightYaml(source) {
-  const lines = String(source).replace(/\r\n/g, '\n').split('\n');
-  const out = lines.map(line => {
-    if (line.trim() === '') {
-      return '';
-    }
-    // a whole-line comment
-    const wholeComment = /^(\s*)(#.*)$/.exec(line);
-    if (wholeComment) {
-      return escape(wholeComment[1]) + '<span class="y-c">' + escape(wholeComment[2]) + '</span>';
-    }
-    // split off a trailing comment, but only one introduced by whitespace-then-#, so a
-    // '#' inside a value (a FHIR fragment URL, say) stays part of the value
-    let body = line;
-    let comment = '';
-    const trailing = /^(.*?)(\s+#.*)$/.exec(line);
-    if (trailing) {
-      body = trailing[1];
-      comment = '<span class="y-c">' + escape(trailing[2]) + '</span>';
-    }
-
-    // a mapping key needs whitespace (or end of line) after the colon - without it the
-    // colon is just part of a scalar, which is exactly what a source line like
-    // '- internal:lang' or '- snomed!:sct_intl_20250201.cache' is
-    const m = /^(\s*)(-\s+)?([A-Za-z0-9_.$-]+)(:)(\s+|$)(.*)$/.exec(body);
-    if (m) {
-      return escape(m[1])
-        + (m[2] ? '<span class="y-d">' + escape(m[2]) + '</span>' : '')
-        + '<span class="y-k">' + escape(m[3]) + '</span>'
-        + '<span class="y-p">' + escape(m[4]) + '</span>'
-        + escape(m[5])
-        + (m[6] ? '<span class="y-v">' + escape(m[6]) + '</span>' : '')
-        + comment;
-    }
-    const item = /^(\s*)(-\s+)(.*)$/.exec(body);
-    if (item) {
-      return escape(item[1])
-        + '<span class="y-d">' + escape(item[2]) + '</span>'
-        + '<span class="y-v">' + escape(item[3]) + '</span>'
-        + comment;
-    }
-    return escape(body) + comment;
-  });
-  return out.join('\n');
+function codeBlock(language, text) {
+  return `<pre class="language-${language}"><code class="language-${language}">${escape(text)}</code></pre>`;
 }
-
-const YAML_STYLE = '<style>' +
-  '.yaml-source { background: #f7f7f7; border: 1px solid #ddd; padding: 12px; overflow-x: auto; ' +
-  'font-family: Menlo, Consolas, monospace; font-size: 90%; line-height: 1.45; }' +
-  '.yaml-source .y-k { color: #0b5394; font-weight: bold; }' +
-  '.yaml-source .y-v { color: #444; }' +
-  '.yaml-source .y-p, .yaml-source .y-d { color: #444; }' +
-  '.yaml-source .y-c { color: #444; font-style: italic; }' +
-  '</style>';
 
 /**
  * The page body for the library source: what the file is, where to get the raw bytes, and
  * the file itself.
  */
 function buildLibrarySourcePage(source, filename, endpointPath) {
-  return YAML_STYLE
-    + '<p>This is the library source this server loads its content from - the code system files, '
+  return '<p>This is the library source this server loads its content from - the code system files, '
     + 'the packages, and the terminology sources it makes available. It is shown here as it is on '
     + 'disk.</p>'
     + '<p>The same URL returns the file itself to anything that does not ask for HTML: '
     + '<code>curl -H "Accept: application/yaml" ' + escape(endpointPath) + '/library</code>, or '
     + '<a href="library?_format=yaml">' + escape(endpointPath) + '/library?_format=yaml</a>.</p>'
     + '<p>Source file: <code>' + escape(filename) + '</code></p>'
-    + '<pre class="yaml-source">' + highlightYaml(source) + '</pre>';
+    + codeBlock('yaml', source);
 }
 
 
@@ -343,6 +296,9 @@ class TxHtmlRenderer {
   languages;
   i18n;
   path;
+  // for someone not logged in when auth.loginForExpensive is on: path -> the login page that
+  // comes back to it, for the links past what they may see (tx.js sets it); else null
+  loginUrlFor = null;
 
   constructor(renderer, liquid, languages, i18n, path) {
     this.renderer = renderer;
@@ -747,16 +703,27 @@ class TxHtmlRenderer {
       this.renderer.showAllCodesHref = null;
       return;
     }
-    this.renderer.includeCodeLimit = MAX_RENDERED_INCLUDE_CODES;
     if (inBundle) {
-      this.renderer.showAllCodesHref = json.id
-        ? `${this.path}/ValueSet/${encodeURIComponent(json.id)}?_format=html&${SHOW_ALL_PARAM}=true` : null;
-    } else if (req?.method === 'GET' && req.originalUrl) {
+      // a few, and the value set's own page (open to anyone) for more
+      this.renderer.includeCodeLimit = MAX_CODES_IN_BUNDLE;
+      this.renderer.showAllCodesHref = json.id ? `${this.path}/ValueSet/${encodeURIComponent(json.id)}?_format=html` : null;
+      this.renderer.showAllLabel = 'See them on its page';
+      return;
+    }
+    this.renderer.includeCodeLimit = MAX_RENDERED_INCLUDE_CODES;
+    if (req?.method === 'GET' && req.originalUrl) {
       const url = new URL(req.originalUrl, 'http://localhost');
       url.searchParams.set(SHOW_ALL_PARAM, 'true');
       this.renderer.showAllCodesHref = url.pathname + url.search;
     } else {
       this.renderer.showAllCodesHref = null;
+    }
+    // someone not logged in (auth.loginForExpensive): Show all needs a login first
+    if (this.loginUrlFor && this.renderer.showAllCodesHref) {
+      this.renderer.showAllCodesHref = this.loginUrlFor(this.renderer.showAllCodesHref);
+      this.renderer.showAllLabel = 'Show all (log in)';
+    } else {
+      this.renderer.showAllLabel = 'Show all';
     }
   }
 
@@ -769,15 +736,69 @@ class TxHtmlRenderer {
     html += '<thead><tr><th>Name</th><th>Value</th></tr></thead>';
     html += '<tbody>';
 
-    if (json.parameter && Array.isArray(json.parameter)) {
-      for (const param of json.parameter) {
-        html += await this.renderParameter(param, codes);
+    // Properties and designations ($lookup) are pulled out of the main table into a
+    // table each below it, where every part becomes a column.
+    const params = Array.isArray(json.parameter) ? json.parameter : [];
+    // In a $lookup response, "name" is the name of the code system, not of the concept
+    const isLookup = params.some((p) => p.name === 'name') && params.some((p) => p.name === 'display');
+    const tabled = { property: [], designation: [] };
+    for (const param of params) {
+      if (Object.prototype.hasOwnProperty.call(tabled, param.name) && Array.isArray(param.part)) {
+        tabled[param.name].push(param);
+      } else {
+        html += await this.renderParameter(param, codes, isLookup && param.name === 'name' ? 'Code System name' : null);
       }
     }
 
     html += '</tbody></table>';
+    html += await this.renderPartsTable('Properties', tabled.property, codes);
+    html += await this.renderPartsTable('Designations', tabled.designation, codes);
     html += this.renderJsonSource(json);
 
+    return html;
+  }
+
+  /**
+   * A table of repeating parameters that each have parts (the properties or the
+   * designations of a $lookup response): one row per parameter, one column per part
+   * name, in the order the part names first appear. A part that repeats in a row (an
+   * additionalUse, a subproperty) is listed in the one cell. Nothing is rendered when
+   * there are no rows.
+   */
+  async renderPartsTable(title, rows, codes) {
+    if (!rows.length) {
+      return '';
+    }
+    const columns = [];
+    for (const row of rows) {
+      for (const part of row.part) {
+        const name = part.name || '';
+        if (!columns.includes(name)) {
+          columns.push(name);
+        }
+      }
+    }
+    let html = `<h3>${escape(title)}</h3>`;
+    html += '<table class="table grid">';
+    html += '<thead><tr>';
+    for (const col of columns) {
+      html += `<th scope="col">${escape(col)}</th>`;
+    }
+    html += '</tr></thead><tbody>';
+    for (const row of rows) {
+      html += '<tr>';
+      for (const col of columns) {
+        const values = [];
+        for (const part of row.part) {
+          if ((part.name || '') === col) {
+            values.push(await this.renderParameterValue(part, codes, row.name));
+          }
+        }
+        html += `<td>${values.join('<br/>')}</td>`;
+      }
+      html += '</tr>';
+    }
+    html += '</tbody></table>';
     return html;
   }
 
@@ -791,7 +812,7 @@ class TxHtmlRenderer {
     html += `<button type="button" class="btn btn-sm btn-outline-secondary" onclick="toggleJsonSource('${resourceId}')">`;
     html += 'Show JSON Source</button>';
     html += `<div id="${resourceId}" class="json-content" style="display: none; margin-top: 10px;">`;
-    html += `<pre>${escape(JSON.stringify(json, null, 2))}</pre>`;
+    html += codeBlock('json', JSON.stringify(json, null, 2));
     html += '</div>';
     html += '</div>';
     return html;
@@ -800,9 +821,9 @@ class TxHtmlRenderer {
   /**
    * Render a single parameter row
    */
-  async renderParameter(param, codes) {
+  async renderParameter(param, codes, label = null) {
     let html = '<tr>';
-    html += `<td>${escape(param.name || '')}</td>`;
+    html += `<td>${escape(label || param.name || '')}</td>`;
     html += '<td>';
     html += await this.renderParameterValue(param, codes, null);
     html += '</td>';
@@ -818,25 +839,50 @@ class TxHtmlRenderer {
    * into it. Building a checker here means the code system is built once for the page
    * rather than once per property.
    *
+   * Codings name their own code system, which may be another one (a designation's use,
+   * say); checkers for those are built when first needed, once per code system for the
+   * page (checkers).
+   *
    * @param {Object} json a Parameters resource
-   * @returns {Promise<{system: string, version: string|null, exists: function}|null>}
+   * @returns {Promise<{system: string|null, version: string|null, exists: function|null, checkers: Map}|null>}
+   *   null when this page can't link codes at all; exists is null when the server does
+   *   not have the code system the response is about
    */
   async parametersCodeContext(json) {
+    if (!this.renderer?.linkResolver?.codeChecker || !this.renderer.opContext) {
+      return null;
+    }
     const value = (name) => (json.parameter || []).find((p) => p.name === name);
-    const system = value('system')?.valueUri || value('system')?.valueString;
-    if (!system || !this.renderer?.linkResolver?.codeChecker || !this.renderer.opContext) {
-      return null;
-    }
+    const system = value('system')?.valueUri || value('system')?.valueString || null;
     const version = value('version')?.valueString || null;
-    try {
-      const exists = await this.renderer.linkResolver.codeChecker(this.renderer.opContext, system, version);
-      return exists ? { system, version, exists } : null;
-    } catch (e) {
-      // A link is a courtesy; failing to work out whether to offer one is not a reason
-      // to fail the page.
-      debugLog(e);
-      return null;
+    const codes = { system, version, exists: null, checkers: new Map() };
+    if (system) {
+      codes.exists = await this.codeCheckerFor(codes, system, version);
     }
+    return codes;
+  }
+
+  /**
+   * The checker for a code system, built once for the page however many codes from it
+   * there are.
+   *
+   * @returns {Promise<function|null>} null if the server does not have the code system
+   */
+  codeCheckerFor(codes, system, version) {
+    const key = system + '|' + (version || '');
+    if (!codes.checkers.has(key)) {
+      codes.checkers.set(key, (async () => {
+        try {
+          return (await this.renderer.linkResolver.codeChecker(this.renderer.opContext, system, version)) || null;
+        } catch (e) {
+          // A link is a courtesy; failing to work out whether to offer one is not a reason
+          // to fail the page.
+          debugLog(e);
+          return null;
+        }
+      })());
+    }
+    return codes.checkers.get(key);
   }
 
   /**
@@ -854,7 +900,7 @@ class TxHtmlRenderer {
    */
   async renderPropertyCode(code, codes) {
     const plain = `<code>${escape(code)}</code>`;
-    if (!codes) {
+    if (!codes || !codes.exists) {
       return plain;
     }
     let display;
@@ -898,6 +944,9 @@ class TxHtmlRenderer {
 
     // Check for complex datatypes
     if (param.valueCoding) {
+      if (parentName === 'designation' && ['use', 'additionalUse'].includes(param.name)) {
+        return await this.renderDesignationUse(param.valueCoding, codes);
+      }
       return await this.renderCoding(param.valueCoding, codes);
     }
     if (param.valueCodeableConcept) {
@@ -998,13 +1047,23 @@ class TxHtmlRenderer {
       parts.push(escape(coding.system));
     }
     if (coding.code) {
-      // A Coding says which code system it is in, so it can be linked - but only when
-      // that is the code system this page already built a checker for. Building one per
-      // coding would mean building a code system per row.
-      const sameSystem = codes && coding.system === codes.system
-        && (!coding.version || !codes.version || coding.version === codes.version);
-      parts.push(sameSystem
-        ? await this.renderPropertyCode(coding.code, codes)
+      // A Coding says which code system it is in, so it can be linked to $lookup on it,
+      // in whatever code system that is (a designation's use is often from another),
+      // if the server has it - checked with that code system's checker, built once for
+      // the page however many codings name it
+      let target = null;
+      if (codes && coding.system) {
+        const sameSystem = coding.system === codes.system
+          && (!coding.version || !codes.version || coding.version === codes.version);
+        if (sameSystem) {
+          target = codes;
+        } else {
+          const exists = await this.codeCheckerFor(codes, coding.system, coding.version || null);
+          target = exists ? { system: coding.system, version: coding.version || null, exists } : null;
+        }
+      }
+      parts.push(target
+        ? await this.renderPropertyCode(coding.code, target)
         : `<code>${escape(coding.code)}</code>`);
     }
     if (coding.display) {
@@ -1015,6 +1074,48 @@ class TxHtmlRenderer {
     }
 
     return parts.join(' | ') || '<em>(empty coding)</em>';
+  }
+
+  /**
+   * A designation's use: what the reader wants is what kind of designation it is
+   * (Synonym, Fully specified name), so it is shown as its display, linked to $lookup on
+   * the code where that will work, with the system and code in its title. With no display
+   * in the coding, the code system's display for it is used; with neither, the code.
+   */
+  async renderDesignationUse(coding, codes) {
+    if (!coding || !coding.code) {
+      return coding ? await this.renderCoding(coding, codes) : '';
+    }
+    const id = (coding.system ? coding.system + '#' : '') + coding.code
+      + (coding.version ? ' (version: ' + coding.version + ')' : '');
+    let target = null;
+    if (codes && coding.system) {
+      const sameSystem = coding.system === codes.system
+        && (!coding.version || !codes.version || coding.version === codes.version);
+      if (sameSystem) {
+        target = codes.exists ? codes : null;
+      } else {
+        const exists = await this.codeCheckerFor(codes, coding.system, coding.version || null);
+        target = exists ? { system: coding.system, version: coding.version || null, exists } : null;
+      }
+    }
+    let display = coding.display || null;
+    let link = null;
+    if (target) {
+      try {
+        const known = await target.exists(coding.code);
+        if (known !== null && known !== undefined) {
+          display = display || known || null;
+          link = this.renderer.linkResolver.lookupLink(target.system, target.version, coding.code);
+        }
+      } catch (e) {
+        debugLog(e);
+      }
+    }
+    const text = display ? escape(display) : `<code>${escape(coding.code)}</code>`;
+    return link
+      ? `<a href="${escape(link)}" title="${escape(id)}">${text}</a>`
+      : `<span title="${escape(id)}">${text}</span>`;
   }
 
   /**
@@ -1147,12 +1248,19 @@ class TxHtmlRenderer {
    * Render CodeSystem resource
    */
   async renderCodeSystem(json, inBundle, _fmt, op, sourcePackage) {
-    // the concept table stops at MAX_RENDERED_CONCEPTS: the whole code system is a link away, as JSON
-    this.renderer.fullContentHref = json.id
-      ? `${this.path}/CodeSystem/${encodeURIComponent(json.id)}?_format=json` : null;
     if (inBundle) {
+      // in a list of search results: a few concepts, and its own page for more
+      this.renderer.conceptLimit = MAX_CODES_IN_BUNDLE;
+      this.renderer.fullContentHref = json.id ? `${this.path}/CodeSystem/${encodeURIComponent(json.id)}?_format=html` : null;
+      this.renderer.fullContentLabel = 'on its page';
       return await this.renderResourceWithNarrative(json, await this.renderer.renderCodeSystem(json));
     } else {
+      // the concept table stops at MAX_RENDERED_CONCEPTS: the whole code system is a link away, as
+      // JSON (for someone not logged in, through the login page: see wholeResourceLink)
+      this.renderer.conceptLimit = MAX_RENDERED_CONCEPTS;
+      const whole = this.wholeResourceLink(json, 'json', 'as JSON');
+      this.renderer.fullContentHref = whole ? whole.href : null;
+      this.renderer.fullContentLabel = whole ? whole.label : 'as JSON';
       let html = `<ul class="nav nav-tabs">`;
       html += this.tab(!_fmt || _fmt == 'html', json.resourceType, json.resourceType, 'html', json.id);
       html += this.tab(_fmt && _fmt == 'html/json', 'JSON', json.resourceType, 'html/json', json.id);
@@ -1222,7 +1330,7 @@ class TxHtmlRenderer {
           if (exp instanceof ValueSet) {
             html += await this.renderer.renderVSExpansion(exp.jsonObj, false)
           } else {
-            html += `<p>Error: `+exp.message+`</p>`;
+            html += `<p>Error: ${escape(String(exp.message))}</p>`;
           }
         }
       } else if (_fmt == "html/json") {
@@ -1286,7 +1394,7 @@ class TxHtmlRenderer {
 
       if ((include.filter || []).length > 0) {
         html += '<h3>Filters</h3>';
-        html += `<pre>${escape(JSON.stringify(json.compose, null, 2))}</pre>`;
+        html += codeBlock('json', JSON.stringify(json.compose, null, 2));
       }
     }
 
@@ -1355,7 +1463,15 @@ class TxHtmlRenderer {
    */
   // eslint-disable-next-line no-unused-vars
   async renderConceptMap(json, inBundle, _fmt, op) {
-    if (inBundle || op) {
+    if (inBundle) {
+      // in a list of search results: a few elements, and its own page for more
+      const capped = capResourceCodes(json, MAX_CODES_IN_BUNDLE);
+      const more = capped.shown === capped.total || !json.id ? '' :
+        `<p><i>This shows the first ${capped.shown.toLocaleString('en-US')} of the ${capped.total.toLocaleString('en-US')} elements.</i> ` +
+        `The whole concept map is <a href="${escape(`${this.path}/ConceptMap/${encodeURIComponent(json.id)}?_format=html`)}">on its page</a>.</p>`;
+      return more + await this.renderResourceWithNarrative(json, await this.renderer.renderConceptMap(capped.resource));
+    }
+    if (op) {
       return await this.renderResourceWithNarrative(json, await this.renderer.renderConceptMap(json));
     } else {
       let html = `<ul class="nav nav-tabs">`;
@@ -1867,12 +1983,20 @@ class TxHtmlRenderer {
       const link = links.find(l => l.relation === rel);
       if (link) {
         const isDisabled = rel === 'self';
-        const label = rel.charAt(0).toUpperCase() + rel.slice(1);
+        let label = rel.charAt(0).toUpperCase() + rel.slice(1);
+        let href = link.url;
+        // someone not logged in sees only the first page (auth.loginForExpensive): the links
+        // past it go to the login page, which comes back to them
+        if (this.loginUrlFor && (rel === 'next' || rel === 'last' || rel === 'previous')) {
+          const url = new URL(link.url, 'http://localhost');
+          href = this.loginUrlFor(url.pathname + url.search);
+          label += ' (log in)';
+        }
 
         if (isDisabled) {
           html += `<li class="page-item active"><span class="page-link">${escape(label)}</span></li>`;
         } else {
-          html += `<li class="page-item"><a class="page-link" href="${escape(link.url)}">${escape(label)}</a></li>`;
+          html += `<li class="page-item"><a class="page-link" href="${escape(href)}">${escape(label)}</a></li>`;
         }
       }
     }
@@ -1999,7 +2123,10 @@ class TxHtmlRenderer {
     if (found) {
       return `<div class="alert alert-danger">This narrative is not shown: ${escape(found)}</div>`;
     }
-    return this.renderResourceWithNarrative(json, json.text?.div);
+    // the parsed tree written out again, never the string as it is: an unterminated tag or
+    // attribute at the end would otherwise swallow the rest of the page
+    const div = json.text?.div;
+    return this.renderResourceWithNarrative(json, typeof div === 'string' && div ? parse5.serialize(parse5.parseFragment(div)) : null);
   }
 
   async renderResourceJson(json) {
@@ -2007,7 +2134,7 @@ class TxHtmlRenderer {
     let html = "";
     html += `<div class="json-content" style="margin-top: 10px;">`;
     html += this.cappedNote(json, capped, 'json', 'JSON');
-    html += `<pre>${escape(JSON.stringify(capped.resource, null, 2))}</pre>`;
+    html += codeBlock('json', JSON.stringify(capped.resource, null, 2));
     html += '</div>';
     return html;
   }
@@ -2020,10 +2147,24 @@ class TxHtmlRenderer {
     if (capped.shown === capped.total) {
       return '';
     }
-    const href = json.id && json.resourceType
-      ? `${this.path}/${encodeURIComponent(json.resourceType)}/${encodeURIComponent(json.id)}?_format=${format}` : null;
+    const whole = this.wholeResourceLink(json, format, `as ${name}`);
     return `<p><i>This shows the first ${capped.shown.toLocaleString('en-US')} of the ${capped.total.toLocaleString('en-US')} codes.</i> ` +
-      (href ? `The whole ${escape(json.resourceType)} can be had <a href="${escape(href)}">as ${name}</a>.` : `The whole resource can be had as ${name}.`) + '</p>';
+      (whole ? `The whole ${escape(json.resourceType)} can be had <a href="${escape(whole.href)}">${escape(whole.label)}</a>.` : `The whole resource can be had as ${name}.`) + '</p>';
+  }
+
+  /**
+   * The link to the whole of a large resource, in JSON or XML, from the page that shows only
+   * part of it: {href, label}, or null when it has no id. For someone not logged in when
+   * auth.loginForExpensive is on, it goes through the login page ("(log in)"): the whole of a
+   * large code system is what the page is cut short to keep from crawlers. (The API itself still
+   * answers JSON to anyone; XML needs a login anyway)
+   */
+  wholeResourceLink(json, format, label) {
+    if (!json.id || !json.resourceType) {
+      return null;
+    }
+    const href = `${this.path}/${encodeURIComponent(json.resourceType)}/${encodeURIComponent(json.id)}?_format=${format}`;
+    return this.loginUrlFor ? { href: this.loginUrlFor(href), label: `${label} (log in)` } : { href, label };
   }
 
   convertResourceToXml(res) {
@@ -2045,7 +2186,7 @@ class TxHtmlRenderer {
     let html = "";
     html += `<div class="xml-content" style="margin-top: 10px;">`;
     html += this.cappedNote(json, capped, 'xml', 'XML');
-    html += `<pre>${escape(xml)}</pre>`;
+    html += codeBlock('markup', xml);
     html += '</div>';
     return html;
   }
@@ -2063,9 +2204,9 @@ class TxHtmlRenderer {
     });
   }
 
-  async buildInfoPage(source, req) {
+  async buildInfoPage(source, req, res) {
     let html = '';
-    const infoContent = await source.info(req);
+    const infoContent = await source.info(req, res);
     html += infoContent;
     return html;
   }
@@ -2082,6 +2223,6 @@ class TxHtmlRenderer {
 
 module.exports = {
   TxHtmlRenderer, capResourceCodes, loadTemplate, acceptsHtml,
-  setPublishLibrarySource, publishesLibrarySource, highlightYaml, buildLibrarySourcePage,
+  setPublishLibrarySource, publishesLibrarySource, buildLibrarySourcePage,
   setSyndicationFeed
 };

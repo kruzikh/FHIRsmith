@@ -5,7 +5,7 @@
 //
 
 /**
- * SQLite storage for the /ips module: projects, their managers, the users, and the IPS
+ * SQLite storage for the /ips module: projects, and the IPS
  * documents in each project, with the search index over them.
  *
  * A document is kept whole, as the JSON that was stored (with the server's id and
@@ -20,6 +20,7 @@
 const Database = require('better-sqlite3');
 const { indexDocument, parseSearch, compositionOf, patientOf, identifierClause } = require('./search');
 const patients = require('./patients');
+const fhirJson = require('../library/fhir/fhir-json');
 
 // the most document JSON one search page carries
 const MAX_PAGE_BYTES = 32 * 1024 * 1024;
@@ -36,8 +37,8 @@ const SCHEMA = `
     created      TEXT NOT NULL
   );
 
-  -- the people who can manage projects. The administrator is not in here: their login is
-  -- in the configuration
+  -- users and project_managers are no longer used: users, logins and the managers of projects
+  -- are the server's (library/security/auth). Kept so a database from before still opens
   CREATE TABLE IF NOT EXISTS users (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     login          TEXT UNIQUE NOT NULL,
@@ -104,6 +105,16 @@ const SCHEMA = `
     made_ms   INTEGER NOT NULL,
     json      TEXT NOT NULL,
     PRIMARY KEY (doc_id, step)
+  );
+
+  -- the patient's comments on a document (the Patient Comments tab): one per document, CommonMark,
+  -- kept apart from the document (which is never altered) and from the step results (so processing
+  -- again leaves it alone)
+  CREATE TABLE IF NOT EXISTS patient_comments (
+    doc_id      INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+    markdown    TEXT NOT NULL,
+    updated_ms  INTEGER NOT NULL,
+    updated_by  TEXT
   );
 
   -- the AI assessment calls made, per project: for the daily cap, and what they cost
@@ -281,7 +292,7 @@ class IpsStore {
       insertIndex: this.db.prepare(`
         INSERT INTO ips_index (doc_id, res, param, type, str, str_lc, sys, code, lo, hi, ref)
         VALUES (@doc_id, @res, @param, @type, @str, @str_lc, @sys, @code, @lo, @hi, @ref)`),
-      readDoc: this.db.prepare('SELECT id, project_id, received, received_ms, source, status, status_message, processed_ms, size, patient_name, patient_gender, patient_birth, comp_date, comp_title, nationality, patient_id, patient_match, json, analysed_json FROM documents WHERE id = ?'),
+      readDoc: this.db.prepare('SELECT id, project_id, received, received_ms, source, status, status_message, processed_ms, size, patient_name, patient_gender, patient_birth, comp_date, comp_title, nationality, patient_id, patient_match, submitted_by, json, analysed_json FROM documents WHERE id = ?'),
       saveAnalysed: this.db.prepare('UPDATE documents SET analysed_json = ? WHERE id = ?'),
       deleteDoc: this.db.prepare('DELETE FROM documents WHERE id = ? AND project_id = ?'),
       countDocs: this.db.prepare('SELECT COUNT(*) AS n FROM documents WHERE project_id = ?'),
@@ -326,6 +337,15 @@ class IpsStore {
     }
     if (!has('national_profiles', 'snomed_edition')) {
       this.db.exec('ALTER TABLE national_profiles ADD COLUMN snomed_edition TEXT');
+    }
+    if (!has('projects', 'submit_users')) {
+      // who may submit besides the token's holders: '' (nobody: the token, or anyone if there is
+      // none), 'any' (any logged in user), 'approved' (users given the ips submitter role)
+      this.db.exec('ALTER TABLE projects ADD COLUMN submit_users TEXT');
+    }
+    if (!has('documents', 'submitted_by')) {
+      // the user who submitted the document ("Name (login)"), when a user did
+      this.db.exec('ALTER TABLE documents ADD COLUMN submitted_by TEXT');
     }
     if (!has('projects', 'ai_json')) {
       // the project's AI assessment settings (JSON; the API key encrypted)
@@ -471,25 +491,12 @@ class IpsStore {
 
   // ---- projects ----
 
-  /** All projects, with their document counts and managers; by name. */
+  /** All projects, with their document counts; by name. (Their managers are the server's: IpsModule.projectsWithManagers) */
   projects() {
-    const rows = this.db.prepare(`
+    return this.db.prepare(`
       SELECT p.id, p.code, p.name, p.description, p.created,
         (SELECT COUNT(*) FROM documents d WHERE d.project_id = p.id) AS documents
       FROM projects p ORDER BY p.name COLLATE NOCASE, p.code`).all();
-    const managers = this.db.prepare(`
-      SELECT pm.project_id, u.id, u.login, u.name FROM project_managers pm JOIN users u ON u.id = pm.user_id ORDER BY u.login`).all();
-    const byProject = new Map();
-    for (const m of managers) {
-      if (!byProject.has(m.project_id)) {
-        byProject.set(m.project_id, []);
-      }
-      byProject.get(m.project_id).push({ id: m.id, login: m.login, name: m.name });
-    }
-    for (const p of rows) {
-      p.managers = byProject.get(p.id) || [];
-    }
-    return rows;
   }
 
   /** @returns {Object|null} the project, including its token */
@@ -558,71 +565,20 @@ class IpsStore {
     return this.db.prepare('UPDATE projects SET token = ? WHERE id = ?').run(token || null, id).changes > 0;
   }
 
+  /** Which users may submit: '' (none), 'any', 'approved' */
+  setProjectSubmitUsers(id, mode) {
+    const m = mode === 'any' || mode === 'approved' ? mode : null;
+    return this.db.prepare('UPDATE projects SET submit_users = ? WHERE id = ?').run(m, id).changes > 0;
+  }
+
+  /** Record the user who submitted a document */
+  setSubmittedBy(id, label) {
+    this.db.prepare('UPDATE documents SET submitted_by = ? WHERE id = ?').run(label || null, id);
+  }
+
   /** Delete a project and everything in it. @returns {boolean} whether there was one */
   deleteProject(id) {
     return this.db.prepare('DELETE FROM projects WHERE id = ?').run(id).changes > 0;
-  }
-
-  /** Replace the set of users who manage a project. */
-  setProjectManagers(projectId, userIds) {
-    this.db.transaction(() => {
-      this.db.prepare('DELETE FROM project_managers WHERE project_id = ?').run(projectId);
-      const ins = this.db.prepare('INSERT OR IGNORE INTO project_managers (project_id, user_id) VALUES (?, ?)');
-      for (const u of userIds) {
-        ins.run(projectId, u);
-      }
-    })();
-  }
-
-  /** The ids of the projects a user manages. */
-  managedProjectIds(userId) {
-    return this.db.prepare('SELECT project_id FROM project_managers WHERE user_id = ?').all(userId).map(r => r.project_id);
-  }
-
-  // ---- users ----
-
-  /** @returns {Array} users, without their password hashes, with the codes of the projects they manage */
-  users() {
-    const rows = this.db.prepare('SELECT id, login, name, created FROM users ORDER BY login').all();
-    const pm = this.db.prepare('SELECT pm.user_id, p.code FROM project_managers pm JOIN projects p ON p.id = pm.project_id ORDER BY p.code').all();
-    const by = new Map();
-    for (const m of pm) {
-      if (!by.has(m.user_id)) {
-        by.set(m.user_id, []);
-      }
-      by.get(m.user_id).push(m.code);
-    }
-    for (const u of rows) {
-      u.projects = by.get(u.id) || [];
-    }
-    return rows;
-  }
-
-  /** @returns {Object|null} the user, including the password hash */
-  userByLogin(login) {
-    return this.db.prepare('SELECT * FROM users WHERE login = ?').get(login) || null;
-  }
-
-  userById(id) {
-    return this.db.prepare('SELECT id, login, name FROM users WHERE id = ?').get(id) || null;
-  }
-
-  createUser(login, name, passwordHash) {
-    const r = this.db.prepare('INSERT INTO users (login, name, password_hash, created) VALUES (?, ?, ?, ?)')
-      .run(login, name, passwordHash, new Date().toISOString());
-    return Number(r.lastInsertRowid);
-  }
-
-  updateUser(id, name, passwordHash) {
-    const n = this.db.prepare('UPDATE users SET name = ? WHERE id = ?').run(name, id).changes;
-    if (n > 0 && passwordHash) {
-      this.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, id);
-    }
-    return n > 0;
-  }
-
-  deleteUser(id) {
-    return this.db.prepare('DELETE FROM users WHERE id = ?').run(id).changes > 0;
   }
 
   // ---- documents ----
@@ -654,7 +610,8 @@ class IpsStore {
           stored[k] = v;
         }
       }
-      const json = JSON.stringify(stored);
+      fhirJson.copyNotes(bundle, stored);
+      const json = fhirJson.stringify(stored);
       this.db.prepare('UPDATE documents SET json = ?, size = ? WHERE id = ?').run(json, Buffer.byteLength(json, 'utf8'), id);
       for (const row of indexDocument(stored)) {
         this.stmts.insertIndex.run({ doc_id: id, ...row });
@@ -682,9 +639,9 @@ class IpsStore {
     if (!row || (projectId !== undefined && row.project_id !== projectId)) {
       return null;
     }
-    row.bundle = JSON.parse(row.json);
+    row.bundle = fhirJson.parse(row.json);
     delete row.json;
-    row.analysed = row.analysed_json ? JSON.parse(row.analysed_json) : null;
+    row.analysed = row.analysed_json ? fhirJson.parse(row.analysed_json) : null;
     delete row.analysed_json;
     row.match = row.patient_match ? JSON.parse(row.patient_match) : null;
     delete row.patient_match;
@@ -693,7 +650,7 @@ class IpsStore {
 
   /** Keep the analysed copy of a document (null to drop it). */
   saveAnalysed(id, bundle) {
-    this.stmts.saveAnalysed.run(bundle ? JSON.stringify(bundle) : null, id);
+    this.stmts.saveAnalysed.run(bundle ? fhirJson.stringify(bundle) : null, id);
   }
 
   /** @returns {boolean} whether there was such a document in the project */
@@ -760,7 +717,7 @@ class IpsStore {
     let previous = null;
     if (match) {
       patientId = match.patientId;
-      previous = JSON.parse(this.db.prepare('SELECT json FROM patients WHERE id = ?').get(patientId).json);
+      previous = fhirJson.parse(this.db.prepare('SELECT json FROM patients WHERE id = ?').get(patientId).json);
     } else {
       patientId = Number(this.db.prepare("INSERT INTO patients (project_id, created_ms, updated_ms, json) VALUES (?, ?, ?, '{}')").run(projectId, receivedMs, receivedMs).lastInsertRowid);
       match = { method: 'new', detail: conflicts.length > 0 ? `Not seen before (${conflicts.join('; ')})` : 'Not seen before' };
@@ -775,7 +732,7 @@ class IpsStore {
   savePatient(patientId, resource, updatedMs) {
     const keys = patients.keysOf(resource);
     this.db.prepare('UPDATE patients SET updated_ms = ?, name = ?, birth_date = ?, gender = ?, json = ? WHERE id = ?')
-      .run(updatedMs, patients.displayName(resource) || null, keys.birthDate || null, keys.gender || null, JSON.stringify(resource), patientId);
+      .run(updatedMs, patients.displayName(resource) || null, keys.birthDate || null, keys.gender || null, fhirJson.stringify(resource), patientId);
     this.db.prepare('DELETE FROM patient_keys WHERE patient_id = ?').run(patientId);
     const add = this.db.prepare('INSERT OR IGNORE INTO patient_keys (patient_id, kind, key) VALUES (?, ?, ?)');
     for (const k of keys.identifiers) {
@@ -796,7 +753,7 @@ class IpsStore {
     let resource = null;
     let last = 0;
     for (const d of docs) {
-      const p = patientOf(JSON.parse(d.json));
+      const p = patientOf(fhirJson.parse(d.json));
       if (p) {
         resource = patients.mergePatient(resource, p, patientId, new Date(d.received_ms).toISOString());
         last = d.received_ms;
@@ -813,7 +770,7 @@ class IpsStore {
     }
     this.db.transaction(() => {
       for (const r of rows) {
-        this.matchPatient(r.project_id, r.id, JSON.parse(r.json), r.received_ms);
+        this.matchPatient(r.project_id, r.id, fhirJson.parse(r.json), r.received_ms);
       }
     })();
   }
@@ -823,13 +780,13 @@ class IpsStore {
     return this.db.prepare(`SELECT p.id, p.name, p.birth_date, p.gender, p.created_ms, p.updated_ms, p.json,
         (SELECT COUNT(*) FROM documents d WHERE d.patient_id = p.id) AS documents
       FROM patients p WHERE p.project_id = ? ORDER BY p.updated_ms DESC, p.id DESC`).all(projectId)
-      .map(r => ({ ...r, resource: JSON.parse(r.json) }));
+      .map(r => ({ ...r, resource: fhirJson.parse(r.json) }));
   }
 
   /** One of the project's patients, or null. */
   patient(projectId, patientId) {
     const r = Number.isInteger(patientId) ? this.db.prepare('SELECT * FROM patients WHERE id = ? AND project_id = ?').get(patientId, projectId) : null;
-    return r ? { ...r, resource: JSON.parse(r.json) } : null;
+    return r ? { ...r, resource: fhirJson.parse(r.json) } : null;
   }
 
   /** A patient's documents, the most recently received first: id, received, title, date, how matched. */
@@ -1040,6 +997,24 @@ class IpsStore {
     }
     this.stmts.clearResults.run(id);
     return 'queued';
+  }
+
+  // ---- the patient's comments ----
+
+  /** @returns {{markdown: string, updated: string, by: string|null}|null} the document's patient comment */
+  patientComment(docId) {
+    const row = this.db.prepare('SELECT markdown, updated_ms, updated_by FROM patient_comments WHERE doc_id = ?').get(docId);
+    return row ? { markdown: row.markdown, updated: new Date(row.updated_ms).toISOString(), by: row.updated_by } : null;
+  }
+
+  /** Keep the document's patient comment, replacing the one before; empty (or only spaces) removes it. */
+  savePatientComment(docId, markdown, by, nowMs = Date.now()) {
+    if (!markdown || !markdown.trim()) {
+      this.db.prepare('DELETE FROM patient_comments WHERE doc_id = ?').run(docId);
+      return;
+    }
+    this.db.prepare('INSERT OR REPLACE INTO patient_comments (doc_id, markdown, updated_ms, updated_by) VALUES (?, ?, ?, ?)')
+      .run(docId, markdown, nowMs, by || null);
   }
 
   // ---- the processing steps' results ----

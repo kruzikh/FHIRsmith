@@ -3,12 +3,12 @@ const crypto = require('crypto');
 const axios = require('axios');
 const { AbstractValueSetProvider } = require('./vs-api');
 const { ValueSetDatabase } = require('./vs-database');
-const { VersionUtilities } = require('../../library/version-utilities');
-const folders = require('../../library/folder-setup');
+const { VersionUtilities } = require('../../library/fhir/version-utilities');
+const folders = require('../../library/server/folder-setup');
 const {debugLog} = require("../operation-context");
 const { applyIdPrefix, stripIdPrefix } = require("../library/resource-ids");
 // the server log ({vsac}): sync progress for each value set and page is at debug level
-const vsacLog = require('../../library/logger').getInstance().child({ module: 'vsac' });
+const vsacLog = require('../../library/server/logger').getInstance().child({ module: 'vsac' });
 
 // Persisted watermark for the phase-1b _lastUpdated scan.
 const VSAC_LAST_UPDATED_KEY = 'vsac_last_updated_date';
@@ -20,6 +20,9 @@ const VSAC_PENDING_PROGRESS_KEY = 'vsac_pending_progress';
 
 // The longest delay a Node timer accepts; a longer one fires after 1 ms.
 const MAX_TIMER_MS = 2 ** 31 - 1;
+
+// how long scanAllValueSets goes before it lets other work run (a real turn of the event loop)
+const SCAN_YIELD_MS = 25;
 
 // A follower (cluster.md) compares its generation with the database's at most this often,
 // when a request uses the value sets
@@ -136,13 +139,13 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
    * @param {number} [config.refreshIntervalHours=24] - Hours between refresh scans
    * @param {string} [config.baseUrl='https://cts.nlm.nih.gov/fhir'] - Base URL for VSAC FHIR server
    * @param {number} [config.timeoutMs=120000] - HTTP request timeout in milliseconds
-   * @param {string} [config.resyncPassword] - If set, enables the operator "resync a ValueSet"
+   * @param {boolean} [config.resync] - false turns off the "resync a ValueSet"
    *   form on the /info page, gated by this password. If unset, the form is not offered.
    * @param {number} [config.valueSetCacheMB=64] - Size (of their stored JSON) of the recently used
    *   value sets kept parsed (see RecentValueSets); 0 for none. This is measured in stored JSON,
    *   not memory: parsed, they take several times this much heap, and in cluster mode each
    *   worker has its own
-   * @param {string} [config.cluster] - set by --role (library/role.js), else absent: 'leader'
+   * @param {string} [config.cluster] - set by --role (library/cluster/role.js), else absent: 'leader'
    *   (the master) syncs, and bumps the database's generation after each sync; 'follower' (a
    *   tx-worker) never syncs, and catches up when the generation moves (catchUp)
    */
@@ -156,7 +159,10 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
 
     this.apiKey = config.apiKey;
     // Optional operator password for the on-demand resync form (see info()).
-    this.resyncPassword = config.resyncPassword || null;
+    this.resyncAllowed = config.resync !== false;
+    if (config.resyncPassword) {
+      vsacLog.warn('VSAC: resyncPassword is no longer used - the server\'s administrators (logged in) can resync a ValueSet from the info page');
+    }
     this.cacheFolder = folders.ensureFolder("terminology-cache", "vsac");
     // https: every request carries the API key. (VSAC redirects http to https, but only after
     // the key has been sent in the clear)
@@ -488,6 +494,9 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
 
     this.isRefreshing = true;
     const runId = await this.database.startRun();
+    // what phase 2 has written (phases 1 and 1b only read): a run that fails before writing
+    // anything has nothing for the followers to catch up with
+    let tracking = { totalFetched: 0, totalNew: 0, totalUpdated: 0, count: 0, newCount : 0 };
 
     try {
       // phase 1: list all value sets
@@ -552,7 +561,6 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
       this.queue = [...new Set([...leftover, ...this.queue])];
       await this._savePendingQueue(this.queue);
 
-      let tracking = { totalFetched: 0, totalNew: 0, totalUpdated: 0, count: 0, newCount : 0 };
       // URLs that fail even after a requeue are permanently dropped this run; we
       // hold the watermark back when this is non-zero so they get re-scanned.
       let permanentFailures = 0;
@@ -618,8 +626,10 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
       debugLog(error, 'Error during VSAC refresh:');
       this.stats.taskError('VSAC Sync', `Error (${error.message})`);
       await this.database.failRun(runId, error.message);
-      if (this.cluster) {
-        // what the run wrote before it failed is in the database
+      if (this.cluster && (tracking.totalNew > 0 || tracking.totalUpdated > 0)) {
+        // what the run wrote before it failed is in the database. A run that wrote nothing
+        // (VSAC refusing the first request, say) leaves the followers alone: catching up
+        // drops every process's recently used value sets for nothing
         await this.database.bumpGeneration();
       }
       throw error;
@@ -701,6 +711,51 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
   }
 
   /**
+   * The error for a failed request to VSAC, saying what VSAC said: the status alone doesn't
+   * (the status text is empty over HTTP/2), and a 401 with a key that works before and after
+   * can't be looked into without the body and the WWW-Authenticate header. Our own
+   * Authorization header is never included
+   * @param {Error} error - the axios error
+   * @param {string} url - the URL asked for (relative to the base URL)
+   * @returns {Error}
+   * @private
+   */
+  _httpError(error, url) {
+    let msg;
+    if (error.response) {
+      const res = error.response;
+      msg = `HTTP ${res.status}${res.statusText ? ' ' + res.statusText : ''} for ${url}`;
+      const challenge = res.headers && res.headers['www-authenticate'];
+      if (challenge) {
+        msg += ` (WWW-Authenticate: ${challenge})`;
+      }
+      let body = res.data;
+      if (body !== undefined && body !== null && body !== '') {
+        if (Buffer.isBuffer(body)) {
+          body = body.toString('utf8');
+        } else if (typeof body !== 'string') {
+          try {
+            body = JSON.stringify(body);
+          } catch (e) {
+            body = String(body);
+          }
+        }
+        body = body.replace(/\s+/g, ' ').trim();
+        msg += `: ${body.length > 300 ? body.substring(0, 300) + '...' : body}`;
+      }
+    } else if (error.request) {
+      msg = `Network error: No response received for ${url}${error.code ? ' (' + error.code + ')' : ''}`;
+    } else {
+      msg = `Request error for ${url}: ${error.message}`;
+    }
+    const result = new Error(msg);
+    if (error.response) {
+      result.status = error.response.status;
+    }
+    return result;
+  }
+
+  /**
    * Fetch a FHIR Bundle from the server
    * @param {string} url - Relative URL to fetch
    * @returns {Promise<Object>} FHIR Bundle
@@ -716,13 +771,7 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
         throw new Error('VSAC Response is not a FHIR Bundle');
       }
     } catch (error) {
-      if (error.response) {
-        throw new Error(`HTTP ${error.response.status}: ${error.response.statusText}`);
-      } else if (error.request) {
-        throw new Error('Network error: No response received');
-      } else {
-        throw new Error(`Request error: ${error.message}`);
-      }
+      throw this._httpError(error, url);
     }
   }
 
@@ -742,13 +791,7 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
         throw new Error('VSAC Response is not a FHIR ValueSet');
       }
     } catch (error) {
-      if (error.response) {
-        throw new Error(`HTTP ${error.response.status}: ${error.response.statusText}`);
-      } else if (error.request) {
-        throw new Error('Network error: No response received');
-      } else {
-        throw new Error(`Request error: ${error.message}`);
-      }
+      throw this._httpError(error, "/ValueSet/"+id);
     }
   }
 
@@ -1093,13 +1136,34 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
     return await this.database.listAllValueSets();
   }
 
+  /**
+   * Changes when the value sets scanAllValueSets reads may have changed: the database's
+   * generation (a sync moves it, in a cluster) and when the last sync began. For what is worked
+   * out from a scan and kept (the problems page)
+   * @returns {Promise<string>}
+   */
+  async scanSignature() {
+    if (this._followerHasNoDatabase()) {
+      return 'none';
+    }
+    let generation;
+    try {
+      generation = await this.database.getGeneration();
+    } catch (e) {
+      generation = 'unknown';
+    }
+    return `${generation}|${this.lastRefresh ? this.lastRefresh.getTime() : ''}`;
+  }
+
   async scanAllValueSets(fn) {
     if (this._followerHasNoDatabase()) {
       return;
     }
-    // the latest version of each url, once (read in batches)
+    // the latest version of each url, once (read in batches), on a connection of the scan's
+    // own; each value set is made from its row as the scan comes to it, letting other work run
+    // every SCAN_YIELD_MS
     const versions = new Map();
-    for (const row of await this.database.listVersions(null)) {
+    for (const row of await this.database.listVersionsForScan()) {
       let map = versions.get(row.url);
       if (!map) {
         map = new Map();
@@ -1108,11 +1172,17 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
       this.database.addToMap(map, row.id, row.url, row.version, row);
     }
     const urls = [...versions.keys()].sort();
+    let lastYield = performance.now();
     for (let i = 0; i < urls.length; i += 500) {
       const batch = urls.slice(i, i + 500).map(url => ({ url, row: this._findVersion(versions.get(url), url) }));
-      const valueSets = await this.database.loadValueSets(batch.map(b => b.row.id), this.sourcePackage());
+      const rows = await this.database.readRowsForScan(batch.map(b => b.row.id));
       for (const b of batch) {
-        let vs = valueSets.get(b.row.id);
+        if (performance.now() - lastYield >= SCAN_YIELD_MS) {
+          await new Promise(resolve => setImmediate(resolve));
+          lastYield = performance.now();
+        }
+        const row = rows.get(b.row.id);
+        let vs = row ? this.database.valueSetFromRow(row, this.sourcePackage()) : null;
         if (vs) {
           this._prepare(vs);
         } else {
@@ -1241,27 +1311,18 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
   }
 
   /**
-   * Whether the on-demand resync form is enabled (a resyncPassword is configured).
+   * Whether the on-demand resync form is there at all: unless resync is false in the
+   * configuration. Only the server's administrators (library/security/auth) see and use it.
    */
   _resyncEnabled() {
     // a follower doesn't write: the info pages are routed to the master
-    return !!this.resyncPassword && this.cluster !== 'follower';
+    return this.resyncAllowed && this.cluster !== 'follower';
   }
 
-  /**
-   * Timing-safe comparison of a provided password against the configured one.
-   * @private
-   */
-  _passwordMatches(provided) {
-    if (!this.resyncPassword) {
-      return false;
-    }
-    const a = Buffer.from(String(provided == null ? '' : provided));
-    const b = Buffer.from(String(this.resyncPassword));
-    if (a.length !== b.length) {
-      return false;
-    }
-    return crypto.timingSafeEqual(a, b);
+  /** Is the request from one of the server's administrators? @private */
+  _isAdministrator(req) {
+    const user = req ? require('../../library/security/auth').currentUser(req) : null;
+    return !!(user && user.isAdmin);
   }
 
   /**
@@ -1283,9 +1344,9 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
   }
 
   /**
-   * Handle a POST from the resync form. Validates the password (timing-safe) and,
+   * Handle a POST from the resync form. From one of the server's administrators, and
    * if a full sync isn't already running, resyncs the requested URL. Returns an
-   * HTML notice. Never echoes or logs the password.
+   * HTML notice.
    * @private
    */
   async _handleResyncRequest(req) {
@@ -1296,10 +1357,8 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
     const body = req.body || {};
     const url = this._expandOidOrUrl(body.url);
 
-    if (!this._passwordMatches(body.password)) {
-      // Small delay to blunt brute-forcing; reveal nothing else.
-      await new Promise(r => setTimeout(r, 1000));
-      return '<p style="color:#a00"><strong>Incorrect password &mdash; no action taken.</strong></p>';
+    if (!this._isAdministrator(req)) {
+      return '<p style="color:#a00"><strong>Only the server\'s administrators can resync a ValueSet (log in) &mdash; no action taken.</strong></p>';
     }
     if (!url) {
       return '<p style="color:#a00">Enter a ValueSet URL to resync.</p>';
@@ -1335,26 +1394,31 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
   }
 
   /**
-   * The resync form HTML, or '' when the feature is disabled (no password set).
+   * The resync form HTML, for an administrator; else '' (or, when it is enabled, a link to log in)
    * @private
    */
-  _resyncFormHtml() {
+  _resyncFormHtml(req, res) {
     if (!this._resyncEnabled()) {
       return '';
     }
-    return `<form method="post" autocomplete="off" style="margin:0 0 1em 0; padding:0.75em; border:1px solid #ccc; background:#f7f7f7">
+    const escape = require('escape-html');
+    if (!this._isAdministrator(req)) {
+      const auth = require('../../library/security/auth');
+      return req ? `<p style="font-size: 85%"><a href="${escape(auth.loginUrl(req))}">Log in</a> as an administrator to resync a ValueSet.</p>` : '';
+    }
+    const csrf = res && res.locals && res.locals._csrf ? `<input type="hidden" name="_csrf" value="${escape(res.locals._csrf)}">` : '';
+    return `<form method="post" autocomplete="off" style="margin:0 0 1em 0; padding:0.75em; border:1px solid #ccc; background:#f7f7f7">${csrf}
   <strong>Resync a ValueSet</strong>
   <div style="margin-top:0.5em">
     <label>ValueSet URL or OID: <input type="text" name="url" size="70" autocomplete="off"></label>
   </div>
   <div style="margin-top:0.5em">
-    <label>Password: <input type="password" name="password" autocomplete="off"></label>
     <button type="submit">Resync</button>
   </div>
 </form>`;
   }
 
-  async info(req) {
+  async info(req, res) {
     const escape = require('escape-html');
 
     // Operator action: resync a specific ValueSet (POST from the form below).
@@ -1420,7 +1484,7 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
         : '—';
 
     let html = '';
-    html += this._resyncFormHtml();
+    html += this._resyncFormHtml(req, res);
     html += resyncNotice;
     html += '<h3>VSAC Sync History</h3>';
     html += '<table class="grid">';

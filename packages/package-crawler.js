@@ -5,8 +5,8 @@
 //
 
 const axios = require('axios');
-const { requestDeadline, describeRequestFailure } = require('../library/http-limits');
-const { parseXmlOffThread } = require('../library/xml-off-thread');
+const { requestDeadline, describeRequestFailure } = require('../library/server/http-limits');
+const { parseXmlOffThread } = require('../library/utils/xml-off-thread');
 const crypto = require('crypto');
 const zlib = require('zlib');
 const fs = require('fs');
@@ -17,8 +17,11 @@ const http = require('http');
 const https = require('https');
 const ipaddr = require('ipaddr.js');
 const {debugLog} = require("../tx/operation-context");
-const {Parser: TarParser} = require('tar');
+const {entries: tarEntries} = require('tar');
 const {integrityOfSync, verifyPackageSignature} = require('./npm-signing');
+const {MAX_UNPACKED_MB} = require('../library/fhir/package-limits');
+const {EntryNames, pathProblem} = require('../library/fhir/package-names');
+const {unzipped} = require('../library/fhir/package-unzip');
 
 const MB = 1024 * 1024;
 
@@ -27,7 +30,8 @@ const MB = 1024 * 1024;
 // All can be set in the packages "crawler" config section:
 //   maxDownloadMB  the package file as downloaded (or read from a local feed)
 //   maxUnpackedMB  the total of the package's files once unzipped. The files are streamed,
-//                  not held, so this limits the work, not the memory
+//                  not held, so this limits the work, not the memory. The default is the
+//                  limit everywhere FHIRsmith unpacks a package (library/fhir/package-limits.js)
 //   maxFileMB      a file the crawler reads: package.json, .index.json, ig.ini, and each
 //                  .json file (for its url). Memory is bounded by this, not by the package
 //   maxFiles       the number of files in the package
@@ -35,7 +39,7 @@ const MB = 1024 * 1024;
 //   maxRequestSeconds  the longest a download (a feed or a package) may take, response included:
 //                  axios's timeout only covers the wait for the response to start, so a server
 //                  that then sends a byte now and then could hold the crawl for as long as it liked
-const LIMIT_DEFAULTS = { maxDownloadMB: 250, maxUnpackedMB: 4096, maxFileMB: 50, maxFiles: 250000, maxFeedMB: 50, maxRequestSeconds: 300 };
+const LIMIT_DEFAULTS = { maxDownloadMB: 250, maxUnpackedMB: MAX_UNPACKED_MB, maxFileMB: 50, maxFiles: 250000, maxFeedMB: 50, maxRequestSeconds: 300 };
 
 function crawlerLimits(config) {
   const c = { ...LIMIT_DEFAULTS, ...(config?.crawler || {}) };
@@ -295,8 +299,8 @@ class PackageCrawler {
   // http/https agents that route every connection through the SSRF lookup. Cached so
   // connections can be pooled across requests. Node doesn't do a lookup when the host is
   // an IP address (http://127.0.0.1/, http://169.254.169.254/), so those are checked here.
-  // allowLoopback: loopback addresses are allowed too (/npm-check, so it can check this
-  // server itself); other non-public addresses are still refused. The crawler doesn't use it.
+  // allowLoopback: loopback addresses are allowed too (the npm registry checks' tests, against
+  // a server on this machine); other non-public addresses are still refused. The crawler doesn't use it.
   guardedAgents({allowLoopback = false} = {}) {
     this._guardedAgentSets = this._guardedAgentSets || {};
     const key = allowLoopback ? 'loopback' : 'public';
@@ -977,7 +981,8 @@ class PackageCrawler {
 
   // Runs fn inside a database transaction: all of its writes commit, or none do. The crawler
   // stores one package at a time, so its transactions never nest. The connection is shared
-  // with the web side, so a write it makes meanwhile (a download count) joins the transaction.
+  // with the web side, so a write it makes meanwhile joins the transaction (the download counts
+  // don't: they have a connection of their own - PackagesModule.openCountsConnection).
   async transaction(fn) {
     await this.run('BEGIN IMMEDIATE');
     try {
@@ -1223,107 +1228,72 @@ class PackageCrawler {
   // Reads what the crawler needs from a package as the package is unzipped and untarred:
   // package.json, .index.json and ig.ini, the file names, and the url of each resource. Only
   // those files are held, one at a time, so memory is bounded by maxFileMB however large
-  // the package unpacks to (see crawlerLimits)
+  // the package unpacks to (see crawlerLimits). A package with a name with a .. segment, or
+  // two files of the same name (library/fhir/package-names.js), is refused
   async unpackPackage(packageBuffer) {
     const limits = crawlerLimits(this.config);
     const meta = {};
     const fileNames = [];
     const resourceUrls = [];
     const skipped = [];
+    const names = new EntryNames();
 
-    await new Promise((resolve, reject) => {
-      let unpacked = 0;
-      let failed = false;
-      const gunzip = zlib.createGunzip();
-      const fail = (e) => {
-        if (!failed) {
-          failed = true;
-          gunzip.destroy();
-          reject(e);
-        }
-      };
-
-      const parser = new TarParser({
-        onReadEntry: (entry) => {
-          if (failed || !['File', 'OldFile', 'ContiguousFile'].includes(entry.type)) {
-            entry.resume();
-            return;
-          }
-          const name = entry.path.replace(/^package\//, '');
-          fileNames.push(name);
-          if (fileNames.length > limits.maxFiles) {
-            fail(new Error(`the package has more than ${limits.maxFiles} files (maxFiles)`));
-            entry.resume();
-            return;
-          }
-          const isMeta = META_FILES.has(name);
-          if (!isMeta && !name.endsWith('.json')) {
-            entry.resume();
-            return;
-          }
-          if (entry.size > limits.maxFileBytes) {
-            if (name === 'package.json') {
-              fail(new Error(`package.json is ${Math.round(entry.size / MB)} MB, more than the limit of ${limits.maxFileBytes / MB} MB (maxFileMB)`));
-            } else {
-              skipped.push(name);
-            }
-            entry.resume();
-            return;
-          }
-          const chunks = [];
-          entry.on('data', (chunk) => chunks.push(chunk));
-          entry.on('end', () => {
-            if (failed) {
-              return;
-            }
-            const text = Buffer.concat(chunks).toString('utf8');
-            if (isMeta) {
-              meta[name] = text;
-            }
-            if (name.endsWith('.json') && name !== 'package.json' && name !== '.index.json') {
-              try {
-                const json = JSON.parse(text);
-                if (json.url && json.resourceType) {
-                  resourceUrls.push(json.url);
-                }
-              } catch (e) {
-                // not a resource
-              }
-            }
-          });
-        }
-      });
-      parser.on('warn', (code, message) => {
-        if (code === 'TAR_BAD_ARCHIVE') {
-          fail(new Error(`not a tar file once unzipped (${message})`));
-        }
-      });
-      parser.on('error', fail);
-      parser.on('end', () => {
-        if (!failed) {
-          resolve();
-        }
-      });
-
-      gunzip.on('data', (chunk) => {
-        if (failed) {
-          return;
-        }
-        unpacked += chunk.length;
-        if (unpacked > limits.maxUnpackedBytes) {
-          fail(new Error(`the package unzips to more than the limit of ${limits.maxUnpackedBytes / MB} MB (maxUnpackedMB)`));
-          return;
-        }
-        parser.write(chunk);
-      });
-      gunzip.on('end', () => {
-        if (!failed) {
-          parser.end();
-        }
-      });
-      gunzip.on('error', (e) => fail(new Error(`could not unzip the package: ${e.message}`)));
-      gunzip.end(packageBuffer);
+    const input = unzipped(packageBuffer, {
+      maxBytes: limits.maxUnpackedBytes,
+      tooBig: () => new Error(`the package unzips to more than the limit of ${limits.maxUnpackedBytes / MB} MB (maxUnpackedMB)`),
+      unzipError: (e) => new Error(`could not unzip the package: ${e.message}`)
     });
+    // not strict, as before: nothing is written, so what extract() refuses (an absolute path, say)
+    // does no harm here; but data that isn't a tar at all is refused
+    let notTar = null;
+    const onwarn = (code, message) => {
+      if (code === 'TAR_BAD_ARCHIVE' && !notTar) {
+        notTar = new Error(`not a tar file once unzipped (${message})`);
+      }
+    };
+    for await (const entry of tarEntries(input, { maxDecompressionRatio: 1, onwarn })) {
+      // a name with a .. segment, or two files of the same name (see library/fhir/package-names.js)
+      const problem = pathProblem(entry.path) || (entry.type === 'Directory' ? null : names.add(entry.path));
+      if (problem) {
+        throw new Error(problem);
+      }
+      if (!['File', 'OldFile', 'ContiguousFile'].includes(entry.type)) {
+        continue;
+      }
+      const name = entry.path.replace(/^package\//, '');
+      fileNames.push(name);
+      if (fileNames.length > limits.maxFiles) {
+        throw new Error(`the package has more than ${limits.maxFiles} files (maxFiles)`);
+      }
+      const isMeta = META_FILES.has(name);
+      if (!isMeta && !name.endsWith('.json')) {
+        continue;
+      }
+      if (entry.size > limits.maxFileBytes) {
+        if (name === 'package.json') {
+          throw new Error(`package.json is ${Math.round(entry.size / MB)} MB, more than the limit of ${limits.maxFileBytes / MB} MB (maxFileMB)`);
+        }
+        skipped.push(name);
+        continue;
+      }
+      const text = await entry.text();
+      if (isMeta) {
+        meta[name] = text;
+      }
+      if (name.endsWith('.json') && name !== 'package.json' && name !== '.index.json') {
+        try {
+          const json = JSON.parse(text);
+          if (json.url && json.resourceType) {
+            resourceUrls.push(json.url);
+          }
+        } catch (e) {
+          // not a resource
+        }
+      }
+    }
+    if (notTar) {
+      throw notTar;
+    }
 
     return { meta, fileNames, resourceUrls, skipped };
   }

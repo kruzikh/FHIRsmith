@@ -6,6 +6,8 @@ const { BaseCSServices } = require('../cs/cs-base');
 const { CodeSystem } = require('../library/codesystem');
 const { SearchFilterText } = require('../library/designations');
 const { PAGE_SIZE, CONCEPT_PAGE_SIZE, COLD_CACHE_FRESHNESS_MS, OCL_CODESYSTEM_MARKER_EXTENSION } = require('./shared/constants');
+const { sizeProbe, sleep, withSizeProbeSlot } = require('./shared/size-probe');
+const { defaultSuffix, sameChecksum } = require('./shared/checksum');
 const { createOclHttpClient } = require('./http/client');
 const { fetchAllPages, extractItemsAndNext } = require('./http/pagination');
 const { OclReferenceResolver, isOrgOwned } = require('./resolve/reference-resolver');
@@ -17,8 +19,8 @@ const { OCLBackgroundJobQueue } = require('./jobs/background-queue');
 const { OCLConceptFilterContext } = require('./model/concept-filter-context');
 const { toConceptContext } = require('./mappers/concept-mapper');
 const { patchSearchWorkerForOCLCodeFiltering, patchProviderForOCLFactorySync } = require('./shared/patches');
-const regexUtilities = require("../../library/regex-utilities");
-const Logger = require('../../library/logger');
+const regexUtilities = require("../../library/utils/regex-utilities");
+const Logger = require('../../library/server/logger');
 const oclLog = Logger.getInstance().child({ module: 'ocl' });
 
 patchSearchWorkerForOCLCodeFiltering();
@@ -1214,7 +1216,7 @@ class OCLSourceCodeSystemProvider extends BaseCSServices {
     return filterContext;
   }
 
-  async filter(filterContext, prop, op, value) {
+  async filter(filterContext, forIteration, prop, op, value) {
     const normalizedProp = String(prop || '').trim().toLowerCase();
     const normalizedOp = String(op || '').trim().toLowerCase();
 
@@ -1731,6 +1733,9 @@ class OCLSourceCodeSystemFactory extends CodeSystemFactoryProvider {
     this.loadedConceptCount = -1;
     this.loadedChecksum = meta?.checksum || null;
     this.customFingerprint = null;
+    // the source checksum the cold cache file was written for (null: unknown, an older file; files
+    // written before the |default= suffix was kept have the base only, which sameChecksum accepts)
+    this.coldCacheSourceChecksum = null;
     this.backgroundLoadProgress = { processed: 0, total: null };
     this.materializedConceptList = null;
     this.materializedConceptCount = -1;
@@ -1786,6 +1791,7 @@ class OCLSourceCodeSystemFactory extends CodeSystemFactoryProvider {
 
       this.loadedConceptCount = cached.concepts.length;
       this.customFingerprint = cached.fingerprint || null;
+      this.coldCacheSourceChecksum = cached.sourceChecksum || null;
       this.isComplete = true;
 
       if (this.meta?.codeSystem?.jsonObj) {
@@ -1814,16 +1820,19 @@ class OCLSourceCodeSystemFactory extends CodeSystemFactoryProvider {
       await ensureCacheDirectories(CACHE_CS_DIR, CACHE_VS_DIR);
 
       const fingerprint = computeCodeSystemFingerprint(concepts);
+      const sourceChecksum = this.meta?.checksum || this.loadedChecksum || null;
       const cacheData = {
         canonicalUrl,
         version,
         fingerprint,
+        sourceChecksum,
         timestamp: new Date().toISOString(),
         conceptCount: concepts.length,
         concepts
       };
 
       await atomicWriteFile(cacheFilePath, JSON.stringify(cacheData, null, 2));
+      this.coldCacheSourceChecksum = sourceChecksum;
 
       return fingerprint;
     } catch (error) {
@@ -1907,14 +1916,22 @@ class OCLSourceCodeSystemFactory extends CodeSystemFactoryProvider {
       this.reloadColdCacheIfChanged();
       return;
     }
+    // the cold cache file the factory started reading when it was made: decide once it is in,
+    // or a large source would be found incomplete (and its cache old) and downloaded again
+    if (this._coldCacheLoad) {
+      this._coldCacheLoad.then(() => this.scheduleBackgroundLoad(reason), () => this.scheduleBackgroundLoad(reason));
+      return;
+    }
     this.#syncWarmStateWithChecksum();
     const cacheFilePath = getCacheFilePath(CACHE_CS_DIR, this.system(), this.version());
     const cacheAgeMs = getColdCacheAgeMs(cacheFilePath);
 
     // If warm state is complete but cold cache is stale, force a refresh run.
     // This keeps warm data available while ensuring stale cold-cache files are replaced.
+    // A cold cache written for the source's current checksum is not stale, however old the
+    // file: the source hasn't changed since, and downloading it again only loads OCL.
     if (this.isComplete) {
-      if (cacheAgeMs == null || cacheAgeMs < COLD_CACHE_FRESHNESS_MS) {
+      if (cacheAgeMs == null || cacheAgeMs < COLD_CACHE_FRESHNESS_MS || this.#coldCacheMatchesSource()) {
         return;
       }
 
@@ -1930,8 +1947,13 @@ class OCLSourceCodeSystemFactory extends CodeSystemFactoryProvider {
 
     const key = this.#resourceKey();
     const jobKey = `cs:${key}`;
+    // a request (lookup, page or concept miss) needs the source now; the proactive warm-up doesn't
+    const userRequested = reason !== 'proactive-warm';
 
     if (OCLBackgroundJobQueue.isQueuedOrRunning(jobKey)) {
+      if (userRequested) {
+        OCLBackgroundJobQueue.prioritize(jobKey);
+      }
       return;
     }
 
@@ -1948,7 +1970,8 @@ class OCLSourceCodeSystemFactory extends CodeSystemFactoryProvider {
         resolveJobSize: async () => {
           queuedJobSize = await this.#fetchConceptCountFromHeaders();
           return queuedJobSize;
-        }
+        },
+        userRequested
       }
     );
   }
@@ -1979,7 +2002,9 @@ class OCLSourceCodeSystemFactory extends CodeSystemFactoryProvider {
       const allConcepts = Array.from(this.sharedConceptCache.values());
       const newFingerprint = computeCodeSystemFingerprint(allConcepts);
       
-      if (!this.customFingerprint || newFingerprint !== this.customFingerprint) {
+      // Save when the content changed, or when the file doesn't yet say which source checksum it
+      // is for (an older cache): written once, it then stays current while the source does
+      if (!this.customFingerprint || newFingerprint !== this.customFingerprint || !this.#coldCacheMatchesSource()) {
         // Save to cold cache
         const savedFingerprint = await this.#saveColdCache(allConcepts);
         if (savedFingerprint) {
@@ -2085,10 +2110,32 @@ class OCLSourceCodeSystemFactory extends CodeSystemFactoryProvider {
     }
   }
 
+  /**
+   * Whether the cold cache that was read (or written) is that of the source as it is now:
+   * written for the same checksum, as sameChecksum compares them (a new default release is a
+   * change). False for an older file without one
+   */
+  #coldCacheMatchesSource() {
+    const current = this.meta?.checksum || null;
+    return current != null && this.coldCacheSourceChecksum != null && sameChecksum(this.coldCacheSourceChecksum, current);
+  }
+
   #syncWarmStateWithChecksum() {
     const checksum = this.meta?.checksum || null;
     if (this.loadedChecksum == null) {
       this.loadedChecksum = checksum;
+      return;
+    }
+
+    // The |default=<version> suffix comes and goes with whether discovery resolved the default
+    // version in that run (shared/checksum.cjs): its coming or going must not throw away the
+    // loaded concepts, but a different one (a new default release) is a change. The suffix the
+    // concepts were loaded with is kept when this run has none, so that a later run with another
+    // default version is still seen as a change.
+    if (sameChecksum(checksum, this.loadedChecksum)) {
+      if (defaultSuffix(checksum) != null) {
+        this.loadedChecksum = checksum;
+      }
       return;
     }
 
@@ -2201,16 +2248,31 @@ class OCLSourceCodeSystemFactory extends CodeSystemFactoryProvider {
       return null;
     }
 
-    try {
-      const response = await this.httpClient.get(this.meta.conceptsUrl, {
-        params: {
-          limit: 1
+    // The proactive warm-up queues every source at once, and each one asks OCL for its size
+    // here: without a limit that's ~1,800 requests together, some of them fail, and a source
+    // whose size wasn't found is queued last (UNKNOWN_JOB_SIZE) - on tx.mangaradigital.org's
+    // test task (2026-11-26), BRAldeia (8,519 concepts) behind hundreds of larger sources.
+    const attempts = sizeProbe.retryDelaysMs.length + 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0) {
+        await sleep(sizeProbe.retryDelaysMs[attempt - 1]);
+      }
+      try {
+        const response = await withSizeProbeSlot(() => this.httpClient.get(this.meta.conceptsUrl, {
+          params: {
+            limit: 1
+          }
+        }));
+        const count = this.#extractNumFoundFromHeaders(response?.headers);
+        if (count != null) {
+          return count;
         }
-      });
-      return this.#extractNumFoundFromHeaders(response?.headers);
-    } catch (error) {
-      return null;
+        return null; // OCL answered without num_found: asking again won't change that
+      } catch (error) {
+        // a timeout or an error in the burst: try again, then give up (size unknown)
+      }
     }
+    return null;
   }
 
   #extractNumFoundFromHeaders(headers) {

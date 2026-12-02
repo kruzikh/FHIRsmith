@@ -9,7 +9,7 @@
  */
 
 const { Renderer, MAX_RENDERED_INCLUDE_CODES } = require('../../tx/library/renderer');
-const { div } = require('../../library/html');
+const { div } = require('../../library/html/html');
 
 const SYSTEM = 'http://example.org/cs';
 
@@ -79,6 +79,14 @@ describe('renderInclude: how many codes are listed', () => {
     expect(html).toContain('<a href="LINK:c1199">c1199</a>: Code 1199');
     expect(html).not.toContain('more code');
     expect(batches[0].codes).toHaveLength(1200);
+  });
+
+  test('with no limit, it lets other work run as it goes (a turn when one is due, at every row)', async () => {
+    const { renderer } = setup();
+    renderer.includeCodeLimit = null;
+    const spy = jest.spyOn(renderer, 'yieldIfDue');
+    expect(rows(await render(renderer, include(1200)))).toBe(1200);
+    expect(spy.mock.calls.length).toBeGreaterThanOrEqual(1200);
   });
 
   test('at 500 codes, nothing is cut', async () => {

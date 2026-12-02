@@ -1,12 +1,12 @@
 const assert = require("assert");
 const inspector = require("inspector");
 const crypto = require("crypto");
-const {Languages} = require("../library/languages");
+const {Languages} = require("../library/i18n/languages");
 const {Issue} = require("./library/operation-outcome");
 const {CanonicalResource} = require("./library/canonical-resource");
-const Logger = require("../library/logger");
-const memoryGuard = require('../library/memory-guard');
-const { englishMessage } = require('../library/i18nsupport');
+const Logger = require("../library/server/logger");
+const memoryGuard = require('../library/monitor/memory-guard');
+const { englishMessage } = require('../library/i18n/i18nsupport');
 const { markFilters } = require('./library/filter-memo');
 
 // on a resource a client cache holds: the concepts of what providers remembered on its filters
@@ -135,6 +135,11 @@ class ResourceCache {
     // dropped to stay under it). Set from cacheMaxConcepts / cacheMaxTotalConcepts.
     this.maxConceptsPerCache = ResourceCache.MAX_CONCEPTS_PER_CACHE;
     this.maxTotalConcepts = ResourceCache.MAX_TOTAL_CONCEPTS;
+    // Most concepts a resource the cache holds may have for a client to send it again (as a
+    // tx-resource, for the same cache): cacheResendMaxConcepts. Infinity = any
+    this.maxResendConcepts = ResourceCache.MAX_RESEND_CONCEPTS;
+    // whether that also applies to the operation's own valueSet or codeSystem: cacheResendPrimary
+    this.resendCheckPrimary = false;
   }
 
   // Defaults for cacheMaxConcepts and cacheMaxTotalConcepts. 250,000 is about 10x the
@@ -142,6 +147,10 @@ class ResourceCache {
   // the total is 4 such full caches, about 250 MB of heap at about 250 bytes a concept.
   static MAX_CONCEPTS_PER_CACHE = 250000;
   static MAX_TOTAL_CONCEPTS = 1000000;
+  // Default for cacheResendMaxConcepts: a client that has a cache doesn't send what it holds
+  // again (fhir-core keeps a list of what it has sent), so sending a big one again is a client
+  // that isn't keeping track, and pays for it in uploads (tx.fhir.org, 2026-11: 12-40 MB bodies)
+  static MAX_RESEND_CONCEPTS = 20000;
 
   /**
    * Set the concept limits (see the constructor). Infinity = no limit.
@@ -151,6 +160,55 @@ class ResourceCache {
   setLimits(perCache, total) {
     this.maxConceptsPerCache = perCache;
     this.maxTotalConcepts = total;
+  }
+
+  /**
+   * Set cacheResendMaxConcepts and cacheResendPrimary (see the constructor). Infinity = no limit
+   * @param {number} n
+   * @param {boolean} [checkPrimary=false]
+   */
+  setResendLimit(n, checkPrimary = false) {
+    this.maxResendConcepts = n;
+    this.resendCheckPrimary = !!checkPrimary;
+  }
+
+  /**
+   * The concepts of the resource with the same type, url and version as resource that the cache
+   * cacheId holds (as the cache counts them), or null if it holds none
+   * @param {string} cacheId
+   * @param {Object} resource
+   * @returns {number|null}
+   */
+  heldConcepts(cacheId, resource) {
+    const entry = this.cache.get(cacheId);
+    if (!entry || !resource) {
+      return null;
+    }
+    const key = this._resourceKey(resource);
+    const held = entry.resources.find(r => r && this._resourceKey(r) === key);
+    return held ? this._conceptsOf(held) : null;
+  }
+
+  /**
+   * Run fn (synchronous: add, set, start) with a different most concepts for one cache: a client
+   * logged in may have a bigger cache than cacheMaxConcepts (cacheMaxConceptsLoggedIn). The
+   * limit is the request's: a cache that grew big with a login is dropped by a request without
+   * one that adds to it. The memos providers keep on a cache's value sets stay within the
+   * usual limit
+   * @param {number|undefined} perCache - the limit for this request; none, or not more than the usual, changes nothing
+   * @param {function(): *} fn
+   */
+  withConceptLimit(perCache, fn) {
+    if (!(perCache > this.maxConceptsPerCache)) {
+      return fn();
+    }
+    const usual = this.maxConceptsPerCache;
+    this.maxConceptsPerCache = perCache;
+    try {
+      return fn();
+    } finally {
+      this.maxConceptsPerCache = usual;
+    }
   }
 
   /**
@@ -1207,6 +1265,10 @@ class OperationContext {
     // time-limit message; null when not known (no $operation in the path, or not a request)
     this.operationName = null;
     this.ecosystemForwarded = false; // see EcosystemResolver
+    // the request's supplements that have the url of the code system they supplement, that this
+    // operation looked that code system up with (see TerminologyWorker.noteSupplementsWithCodeSystemUrl).
+    // Not shared with copies: a batch entry reports its own
+    this.sameUrlSupplements = null;
     // how many requests answering this one sent to other servers (EcosystemResolver): if any,
     // it's counted as an external request (ServerStats.countExternalRequest). Shared with the
     // copies (a batch's entries), so what they send counts against the request
@@ -1254,7 +1316,9 @@ class OperationContext {
 
   _ensureLanguages(param) {
     assert(typeof param === 'string' || param instanceof Languages, 'Parameter must be string or Languages object');
-    return typeof param === 'string' ? Languages.fromAcceptLanguage(param, this.i18n.languageDefinitions, false) : param;
+    // a string is the request's Accept-Language header: an entry that can't be read is left out
+    // (RFC 9110 12.5.4), as TxParameters does
+    return typeof param === 'string' ? Languages.fromAcceptLanguage(param, this.i18n.languageDefinitions, false, true) : param;
   }
 
   _generateId() {
@@ -1269,6 +1333,44 @@ class OperationContext {
   /** another request sent to another server for this operation */
   countExternalRequest() {
     this._external.requests++;
+  }
+
+  /**
+   * A server in the terminology ecosystem (or the ecosystem registry) that should have been able
+   * to answer for a code system couldn't be asked: the operation reports it, so that a code
+   * system that isn't found here because the server that has it is down doesn't read as one
+   * that doesn't exist (see Provider.findInEcosystem). Shared with copies, like the count
+   *
+   * @param {string} vurl - the code system (url|version) it was for
+   * @param {string} why - what went wrong, in words
+   */
+  noteEcosystemProblem(vurl, why) {
+    if (!this._external.problems) {
+      this._external.problems = new Map();
+    }
+    this._external.problems.set(vurl + ' ' + why, { vurl, why });
+  }
+
+  /**
+   * A supplement the request carries has the url of the code system it supplements, and this
+   * operation looked that code system up: the operation reports it with a warning
+   * (see TerminologyWorker.sameUrlSupplementIssues)
+   *
+   * @param {string} vurl - the supplement's url|version (url, if it has no version)
+   */
+  noteSameUrlSupplement(vurl) {
+    if (!this.sameUrlSupplements) {
+      this.sameUrlSupplements = new Set();
+    }
+    this.sameUrlSupplements.add(vurl);
+  }
+
+  /**
+   * What noteEcosystemProblem was told, in the order it was told
+   * @returns {{vurl: string, why: string}[]}
+   */
+  ecosystemProblems() {
+    return this._external.problems ? [...this._external.problems.values()] : [];
   }
 
   /**
@@ -1379,7 +1481,7 @@ class OperationContext {
       throw error;
     }
 
-    // Memory check (piggyback on same sample). Threshold and limit: library/memory-guard.js
+    // Memory check (piggyback on same sample). Threshold and limit: library/monitor/memory-guard.js
     const rss = memoryGuard.overAbortThreshold(place);
     if (rss) {
       const usedGB = memoryGuard.gb(rss);

@@ -71,7 +71,9 @@ as before.
 | | master | tx-worker |
 |---|---|---|
 | tx module (`/r4`, `/r5` and the other endpoints) | yes (may also serve tx requests) | yes |
-| Every other module (packages, xig, registry, publisher, token, shl, ips, ...) | yes | no |
+| rest module (its endpoints), with `"workerModules": ["rest"]` | yes, and its schema migrations; its background jobs and queues only with `jobsProcess` false (otherwise the jobs process runs them: below) | yes: every request, since all its state is in its databases |
+| Every other module (packages, xig, registry, publisher, shl, ips, ...) | yes | no |
+| Logins (`/auth`, [library/security/auth](library/security/auth/README.md)) | yes | the users and sessions are in one database every process reads: a login on one is one on all (with `auth.sessionSecret` set) |
 | `$closure` (the closure tables) | yes | no: routed to the master (yes, with [`sharedClosure`](#options)) |
 | Syndication feed (the store) | yes | no: routed to the master |
 | VSAC sync, and the resync form on `/info/vsac` | yes | no: reads what the master wrote |
@@ -84,6 +86,17 @@ as before.
 | Log file | `logs/server-<date>.log` | the same file (lines interleave) |
 
 The master loads the terminologies like any tx server: `$closure` needs subsumption.
+
+**The jobs process.** When the rest module is enabled, the launcher also starts a jobs process
+(`--role=jobs`, instance code `j1`, on the internal port after the workers'), straight after the
+master. It runs the rest module only, and does its background work: expired searches, the
+closure, package loads, value set membership, reindexing, and async requests (the queue runner,
+rest/queue/runner.js; subscriptions will go there too). The launcher sends it no requests, so
+that work doesn't hold up a process that serves them. It doesn't run the tx module: a rest
+endpoint's `txServer` that is a path on this server (`/tx/r5`) is reached through the launcher's
+own port, which the launcher gives it as `FHIRSMITH_FRONT_DOOR`. It is restarted like any process
+if it exits, and isn't counted when the launcher sizes the workers to memory (it doesn't load the
+terminologies). `server.cluster.jobsProcess` false leaves the work on the master, as before.
 
 **VSAC.** The master syncs, and when a sync has written its value sets it adds one to a
 generation counter in the VSAC database. A worker remembers the generation its value set list
@@ -173,7 +186,7 @@ With buffering on, nginx reads each request body whole and sends it on with a
 `Content-Length`. The launcher passes a chunked body on chunked, but it has none of nginx's
 limits on what clients send. The same host, because the launcher believes `X-Forwarded-Proto`
 only from a loopback address: from any other it sets it to `http`, so behind an HTTPS nginx on
-another machine the servers would advertise `http://` URLs, and the publisher's `Secure` login
+another machine the servers would advertise `http://` URLs, and the `Secure` login
 cookie would be lost (see [nginx.md](nginx.md#headers-to-pass-to-the-server)).
 
 ## The launcher (cluster.js)
@@ -217,6 +230,27 @@ cookie would be lost (see [nginx.md](nginx.md#headers-to-pass-to-the-server)).
   searches and `$expand` never do. A request in the lane that turns out to be costly (a
   `GET $validate-code` against a value set that must be expanded) costs at most `fastLaneExtra`
   more requests at once on a process
+* keeps large requests, and XML, to a heavy lane. A tx request with a body over
+  `heavyLaneMinBytes` (1 MB, by its `Content-Length`), or in or for XML (`heavyLaneXml`), and
+  no cache-id goes only to the lane's process: the last
+  `heavyLaneProcesses` (1) tx-worker(s), `tx2` with two workers. While the lane's process has
+  one, other requests don't go to it; when it has none, it takes its share like any other.
+  Parsing a large body holds a process's event loop for as long as it takes, and so does
+  much of what is done with what it holds (a large expansion sent as `tx-resource`, say): on
+  tx.fhir.org, bodies of tens of MB held it for 2-5 s, once or twice a minute on every
+  process (2026-11-24). The lane keeps that to one process, and the requests on it wait for
+  each other. A validator's usual requests, with value sets inline, are 10-100 KB. XML is
+  read and written in JavaScript on the event loop, several times slower than JSON, and the
+  largest responses are XML (ICD-10-CM, 13.7 MB); it is also rare (67 of 46,000 requests on
+  tx.fhir.org), so the lane takes all of it, whatever its size. A request is XML as the server
+  decides it: by `_format` (or `format`) in the query if there is one, else by `Accept`
+  (`application/fhir+xml`, `application/xml+fhir` or `application/xml`, unless it also names
+  `text/html`, as a browser's does); `_format=html/xml` (the page's XML tab) counts too, and
+  so does a body whose `Content-Type` is XML. A `_format` in a form post's body isn't seen. A request
+  with a cache-id goes to the process that issued it, whatever its size. A chunked body has no
+  `Content-Length` and doesn't take the lane: nginx, buffering the request (its default),
+  sends one. While the lane's process isn't ready, its requests go to any process. There is
+  no lane unless another process serves tx as well
 * sends no new requests to a process that answered 503 (its memory guard is refusing) for
   `cooldownSeconds` (2), unless every process is refusing. Otherwise the refusing process,
   quick to answer and so the least busy, would draw the waiting requests
@@ -271,15 +305,27 @@ The page keeps to the space it had before (it is often on a wall screen). Top to
 * **The problems**, a line each with a ⚠ and a sentence: processes refusing requests, or the
   memory guard's measure at 90% or more of its refusal threshold; a process that isn't ready
   (starting, restarting); figures gone stale; restarts since launch; under 10% of the disk
-  free; a background task whose last run failed; and a serious npm audit finding.
+  free; a background task whose last run failed (the rest module's included); an async request
+  that has waited 5 minutes or more to be started; and a serious npm audit finding.
 * **The graphs** (see [Graphs](#graphs)); their key is under More.
 * **Background tasks**: one line naming those at work, those whose last run failed (each is
   also a problem, with its state) and the idle ones, then a row for each task at work.
 * **One line** for the server's own upkeep: on `/dashboard`, the FHIRsmith release (and whether
   a newer one is out) and npm audit's result; and, in red, low disk space (under 10% free).
   The npm audit advice and findings follow it when there are any.
-* **More** (closed until opened): the graphs' key, the status panel below, Storage, every
-  background task, and on `/dashboard` the data folder.
+* **More** (closed until opened): the graphs' key, the status panel below, Storage, the rest
+  module's background jobs, every background task, and on `/dashboard` the data folder.
+
+**Rest background jobs**, under More, when the rest module is enabled: what the jobs process (or
+the process that runs the jobs) sends with its figures (rest/queue/status.js). Tiles: async
+requests queued and running, and how long the oldest has waited; of those started in the last
+hour, how long they waited to be started after they were queued (average, p95, max: whether the
+jobs process keeps up) and how long they took; failures in the last 24 hours; package loads
+queued, and how long the last waited; and how far reindexing has got. Then a row per endpoint
+per task: its state (idle, running, failing), how often it runs, its runs, when it last ran and
+how long that took, its failures, and its last error. In the process table, the jobs process's
+cache columns are blank, since it runs no tx module. Without the launcher, a server shows its
+own.
 
 The status panel, under More:
 
@@ -438,9 +484,9 @@ is ready again. So:
 The tx caches page (`/{path}/caches`, see [tx/README.md](tx/README.md#the-caches-page)) is server
 wide: whichever process a request reaches asks the launcher, the launcher asks every process
 that is ready, and the page shows each process's caches and memory, with a column for each and
-the total. Emptying the caches (with `modules.tx.adminPassword`) empties them in every process;
+the total. Emptying the caches (for the server's administrators, logged in) empties them in every process;
 each then runs a full GC. A process that doesn't answer in 30 seconds is shown as not answering,
-one that isn't ready as not running (`library/cluster-caches.js`). Without the launcher (roles
+one that isn't ready as not running (`library/cluster/cluster-caches.js`). Without the launcher (roles
 behind nginx), the page shows, and empties, only the process the request reached.
 
 ## Configuration
@@ -473,6 +519,9 @@ behind nginx), the page shows, and empties, only the process the request reached
 | `server.cluster.recycleSeconds` | | 30 | Seconds a tx-worker may stay over the memory guard's refusal threshold with no request at work before the launcher restarts it. 30: long enough for the guard's own recovery (a forced last-resort GC and `malloc_trim` at once and again 5 s later, `malloc_trim` alone up to once a second) to have its effect, short next to a client's retries; meanwhile every request to the server is refused. The restart costs the worker's caches (see [Limits](#limits-of-this-arrangement)) and the about 15 s it takes to start; the others serve meanwhile, and the gate opens once the old process has exited. 0: never. |
 | `server.cluster.fastLaneExtra` | | 4 | How many more than `maxOutstanding` a process may have when the request is in the fast lane (above). 4: room for the cheap requests of a surge without letting a lane request that turns out to be costly crowd a process. 0: no fast lane. |
 | `server.cluster.normalMinSlots` | | 4 | While other requests wait, the fast lane leaves each process enough slots for this many of them to run, so heavy work keeps going during a flood of cheap requests. 4: in a 3x surge on 4 CPUs (1 master + 2 workers) the heavy requests answered were the same with 4, 8 or no minimum (about 7,100-7,400 in 30 s), but each heavy request running slows the cheap ones on its event loop: the `$lookup` probe took 88 ms (median) with 4, 150-210 ms with 8. With the lane held to 4 slots of its own, the surge was served at 457/s, not about 1,200/s, and the probe took 1.1 s. 0: no minimum. At most `maxOutstanding`. |
+| `server.cluster.heavyLaneMinBytes` | | 1048576 | A tx request with a body bigger than this (its `Content-Length`, in bytes) and no cache-id goes to the heavy lane (above). 1 MB: a validator's usual requests are 10-100 KB, and a body that takes long to parse is tens of MB. Logged at start. 0: not by size (with `heavyLaneXml` false as well, no lane). |
+| `server.cluster.heavyLaneXml` | | true | Whether a tx request in or for XML (no cache-id) goes to the heavy lane (above), whatever its size. true: XML is slow to read and write, and rare. false: XML goes anywhere, unless its body is over `heavyLaneMinBytes`. |
+| `server.cluster.heavyLaneProcesses` | | 1 | How many tx-workers (the last ones) are the heavy lane. 1: large requests and XML are rare, and every process in the lane is one whose other requests wait behind them. There is no lane unless more processes than this serve tx. 0: no lane. |
 | `server.cluster.fastLaneMaxBytes` | | 1024 | The largest `Content-Length` with which a `POST` `$lookup`, `$subsumes` or `$validate-code` takes the fast lane. 1024: a single coding with its parameters is about 450 bytes; an inline value set or code system is larger. Half of a validator's calls are such `POST CodeSystem/$validate-code`s, and with them in the lane a 3x surge on 4 CPUs was served at twice the rate (1210/s vs 608/s, with the same CPU) and they took 24 ms instead of 1 s; the other requests did no worse. 0: a `POST` never does. |
 | `server.memory.trimAllocator` | | true with a role; false without | Whether a process calls `malloc_trim` (Linux with glibc, and the optional `koffi` dependency): with a role, once after loading the library (it gives back 0.6-0.7 GB a process), and while the memory guard is refusing (see [Memory](#memory)). true: the C allocator keeps freed memory resident, and no GC touches it. false with a role: for diagnosis. Without a role it is off unless set true. Each process's memory line at start says whether it is on. |
 | `modules.tx.instanceCode` | | `m0` under the launcher | The master's instance code. The workers are `tx1`, `tx2`, ... The `m0` default is the launcher's: a master started by hand needs this, `--instance-code` or `FHIRSMITH_INSTANCE_CODE` (see [Roles](#roles)). |
@@ -524,6 +573,8 @@ both only apply with a role: `node server.js` with no role ignores them.
 | `server.cluster.sharedCacheMaxMB` | 256 | With `sharedCache`: the most client resources (their JSON, in MB) the file holds, every endpoint's caches together. Past it, the caches least recently used are dropped whole, and a request with a dropped cache-id gets `404` `cache-id-unknown` (`CACHE_ID_EVICTED_SIZE`, which names the cap), so the client starts a new cache. 256: the largest IG Publisher cache session in a corpus of 2,817 from builds against tx.fhir.org held 3.5 MB of resources (p99 2.8 MB, median 55 KB), so this is about 70 times the largest; `cacheMaxTotalConcepts` gives one endpoint about 40 times the largest session's concepts, and this is that room for two busy endpoints. The file on disk is larger than what it holds (indexes, and the pages SQLite keeps for reuse). Each process logs the cap as it starts. 0: no cap. |
 | `server.cluster.sharedClosure` | false | Every tx process answers `$closure`, on the one closure database. |
 | `modules.tx.closure.writeRetries` | 10 | With `sharedClosure`: how many times an add is worked out again when another process changed the table first. |
+| `server.cluster.jobsProcess` | true (with the rest module) | Whether the launcher starts a jobs process for the rest module's background jobs and queues (see [What runs where](#what-runs-where)). false: the master runs them. Started by hand, it is `node server.js --role=jobs --instance-code=j1 --port=P`, with `FHIRSMITH_FRONT_DOOR` set to where the tx endpoints are reached, if a rest endpoint's `txServer` is a path. |
+| `server.cluster.workerModules` | `["tx"]` | The modules the workers run besides tx: `"rest"` is the only other one a worker can run. With it, the launcher sends the rest module's endpoints to any process, as it does tx requests. A rest endpoint on SQLite needs every process on this one machine (SQLite's locking is unreliable on network file systems); on MySQL the workers can be anywhere. See [rest/README.md](rest/README.md#clustering). |
 
 ### Shared cache
 
@@ -722,7 +773,7 @@ What it rests on (classic engine; surge goodput in req/s, the same load generato
 
 The classic engine is flat past its rule's number: a process uses about 1.4-1.9 cores under load
 (its libuv pool), so more add memory, not throughput. An engine whose processes use the CPU
-differently adds its own rule (`registerWorkerRule` in `library/worker-count.js`). Machines of
+differently adds its own rule (`registerWorkerRule` in `library/cluster/worker-count.js`). Machines of
 16 cores and more were not measured: the rule there is extrapolation, and `server.cluster.workers`
 is the way to choose.
 

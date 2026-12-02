@@ -10,7 +10,7 @@
 
 const { Provider } = require('../../tx/provider');
 const { OperationContext } = require('../../tx/operation-context');
-const { Languages } = require('../../library/languages');
+const { Languages } = require('../../library/i18n/languages');
 const { CodeSystemFactoryProvider } = require('../../tx/cs/cs-api');
 
 const SYSTEM = 'http://example.org/states';
@@ -190,6 +190,41 @@ describe('resolveCodes', () => {
     expect(results.map((r) => r && r.description)).toEqual(['Alabama', null, 'Arizona']);
   });
 
+  test('codes a code system has in memory are located letting other work run', async () => {
+    // locate() with no I/O: its awaits resolve at once, so without a real turn of the event
+    // loop now and then, 2,000 codes are one unbroken piece of compute (4.4 s on tx.fhir.org,
+    // for ?_showAll=true on a VSAC value set of LOINC codes)
+    const factory = fakeFactory();
+    const build = factory.build;
+    factory.build = async (...args) => {
+      const csp = await build(...args);
+      const locate = csp.locate;
+      csp.locate = async (code) => {
+        const until = performance.now() + 0.1;
+        while (performance.now() < until) {
+          // busy, as a large in-memory lookup and its display are
+        }
+        return locate(code);
+      };
+      return csp;
+    };
+    const provider = providerWith({ [SYSTEM]: factory });
+    let turns = 0;
+    let ticking = true;
+    const tick = () => {
+      if (ticking) {
+        turns++;
+        setImmediate(tick);
+      }
+    };
+    setImmediate(tick);
+    const results = await provider.resolveCodes(newContext(), SYSTEM, null, many(2000));
+    ticking = false;
+    expect(results).toHaveLength(2000);
+    // 200 ms of compute, with a turn at least every 25 ms
+    expect(turns).toBeGreaterThanOrEqual(4);
+  });
+
   test('no codes, no build', async () => {
     const factory = fakeFactory();
     const provider = providerWith({ [SYSTEM]: factory });
@@ -197,11 +232,24 @@ describe('resolveCodes', () => {
     expect(factory.builds).toBe(0);
   });
 
-  test('a code system that cannot link a code is not built or asked', async () => {
-    // Like RxNorm or LOINC: not iteratable, and codeLink() is the default, which links nothing.
+  test('a code from a code system with no link of its own links to $lookup, if it is there', async () => {
+    // Like UCUM or CPT: not iteratable, and codeLink() is the default, which links nothing.
+    // The code is still checked: a link to a code that doesn't exist is worse than none.
+    const factory = fakeFactory({ iteratable: false });
+    const provider = providerWith({ [SYSTEM + '|2']: factory });
+    const results = await provider.resolveCodes(newContext(), SYSTEM, '2', ['AL', 'XX']);
+    expect(results).toEqual([
+      { link: '/tx/r4/CodeSystem/$lookup?system=http%3A%2F%2Fexample.org%2Fstates&version=2&code=AL', description: 'Alabama' },
+      null
+    ]);
+  });
+
+  test('a code system whose locate() calls another server is not built or asked', async () => {
+    // Like HGVS: checking a code is a call to a web service, one per code on the page.
     const factory = Object.assign(Object.create(CodeSystemFactoryProvider.prototype), {
       builds: 0,
-      id: () => 'db',
+      id: () => 'remote',
+      locateCallsOut: () => true,
       async build() { factory.builds++; throw new Error('should not be built'); },
     });
     const provider = providerWith({ [SYSTEM]: factory });

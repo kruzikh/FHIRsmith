@@ -15,7 +15,7 @@ const {Parameters} = require("../library/parameters");
 const { Issue, OperationOutcome, buildOperationOutcome, outcomeFromError } = require('../library/operation-outcome');
 const {debugLog} = require("../operation-context");
 const {checkAddedParameters} = require("../library/parameter-check");
-const { Languages } = require("../../library/languages");
+const { Languages } = require("../../library/i18n/languages");
 
 class LookupWorker extends TerminologyWorker {
   /**
@@ -82,7 +82,7 @@ class LookupWorker extends TerminologyWorker {
 
       // Handle tx-resource and cache-id parameters from Parameters resource
       if (req.body && req.body.resourceType === 'Parameters') {
-        this.setupAdditionalResources(req.body);
+        await this.setupAdditionalResources(req.body);
       }
 
       // Parse parameters from request
@@ -182,7 +182,7 @@ class LookupWorker extends TerminologyWorker {
 
       // Handle tx-resource and cache-id parameters from Parameters resource
       if (req.body && req.body.resourceType === 'Parameters') {
-        this.setupAdditionalResources(req.body);
+        await this.setupAdditionalResources(req.body);
       }
 
       // Parse parameters from request

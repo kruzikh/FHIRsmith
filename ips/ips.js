@@ -33,8 +33,9 @@
  * from 'submitted' through 'processing' to 'processed' or 'error', and keeping what each
  * step made of the document for the pages to show.
  *
- * Logins work as the publisher's and the testing module's do: a session cookie, bcrypt
- * password hashes, a rate limited login, CSRF tokens on every form.
+ * Logins are the server's (library/security/auth): the administrator manages the module, and the
+ * managers of a project are the users given the ips "manager" role for it. CSRF tokens are on
+ * every form.
  *
  * @module ips/ips
  */
@@ -43,34 +44,46 @@ const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const fhirJson = require('../library/fhir/fhir-json');
+const { duplicatesOutcome } = require('../library/fhir/json-duplicates');
 const scripts = require('./scripts');
 const assets = require('./assets');
 const { minimalIpsProblems } = require('./minimal');
 const rateLimit = require('express-rate-limit');
 const escape = require('escape-html');
-const session = require('express-session');
-const lusca = require('lusca');
-const bcrypt = require('bcrypt');
+const auth = require('../library/security/auth');
 
-const folders = require('../library/folder-setup');
-const htmlServer = require('../library/html-server');
-const { tokenMatches, tokenConfigured } = require('../library/request-token');
-const { requireSameOrigin } = require('../library/same-origin');
-const { checkNarrative, checkResourceNarratives } = require('../library/narrative-check');
+// the role of the users who can be made managers of projects
+const PROJECT_ADMIN = 'project-admin';
+// the role of the users approved to submit to a project, when it takes approved users
+const SUBMITTER = 'submitter';
+
+const folders = require('../library/server/folder-setup');
+const htmlServer = require('../library/html/html-server');
+const { tokenMatches, tokenConfigured } = require('../library/security/request-token');
+const { requireSameOrigin } = require('../library/security/same-origin');
+const { checkNarrative, checkResourceNarratives } = require('../library/fhir/narrative-check');
 const packageJson = require('../package.json');
 const { IpsStore } = require('./store');
 const patients = require('./patients');
 const { parseSearch, listQueryToSearch, capabilitySearchParams, compositionOf, patientOf } = require('./search');
 const render = require('./render');
+const patientComments = require('./patient-comments');
+const exporter = require('./export');
 const { TxClient } = require('./tx-client');
-const { STEPS, stripChecks } = require('./pipeline');
+const { STEPS, stripChecks, withTimeout, generateNarrative, lookupDisplays } = require('./pipeline');
+// how long the clinical profile page waits for its codes' displays
+const PROFILE_LOOKUP_TIMEOUT_MS = 5000;
+const signatures = require('./signatures');
+const { KeyStoreKeyProvider } = require('./signature-keys');
+const keystore = require('../library/security/keystore');
 const { Reports, SOURCES: REPORT_SOURCES } = require('./reports');
 
 // the extension definitions remembered from the validator (the analysis step)
 const MAX_CACHED_EXTENSIONS = 5000;
 const { IpsValueSets } = require('./ips-valuesets');
 const aiClient = require('./ai-client');
-const { ShlClient } = require('./share');
+const { ShlClient, qrPng } = require('./share');
 const { ShlViewer, Trace } = require('./viewer');
 const composer = require('./composer');
 const editorSchema = require('./editor-schema');
@@ -79,6 +92,117 @@ const { MembershipSession } = require('./membership');
 
 const TEMPLATE = 'ips';
 const DEFAULT_DATABASE = 'ips/ips-content.db';
+// how far apart the system signs documents for any one address (modules.ips.signing.systemSeconds)
+const DEFAULT_SYSTEM_SIGNING_SECONDS = 10;
+// how long signatures.js sign() has
+const SIGN_TIMEOUT_MS = 30000;
+
+/** A form's checkbox-like field: on? */
+function isOn(v) {
+  return v === true || v === '1' || v === 'on' || v === 'true';
+}
+
+// ---- $document: its parameters and formats ----
+
+// its OperationDefinition (ips/OperationDefinition-ips-document.json), where it is on GitHub
+const DOCUMENT_OPERATION_DEFINITION = 'https://github.com/HealthIntersections/FHIRsmith/blob/main/ips/OperationDefinition-ips-document.json';
+
+// what $document gives (format-type), and the mime types (Accept, _format) that ask for each:
+// image/png is a QR code - a VHL, unless format-type says shl
+const DOCUMENT_FORMAT_TYPES = ['json', 'pdf', 'zip', 'shl', 'vhl'];
+const DOCUMENT_MIME = {
+  'application/fhir+json': 'json', 'application/json': 'json', 'fhir+json': 'json', json: 'json', '*/*': 'json', 'application/*': 'json',
+  'application/zip': 'zip', 'application/pdf': 'pdf', 'image/png': 'vhl'
+};
+const DOCUMENT_ACCEPTS = 'application/fhir+json (or application/json), application/zip, application/pdf, or image/png';
+const DOCUMENT_BOOLEANS = { 'user-sign': 'userSign', 'system-sign': 'systemSign', 'patient-notes': 'patientNotes', 'regenerate-narrative': 'regenerateNarrative' };
+// the outcome code for each status a copy can fail with
+const OUTCOME_CODES = { 401: 'login', 404: 'not-supported', 409: 'conflict', 422: 'processing', 429: 'throttled', 503: 'transient' };
+
+/**
+ * $document's parameters: from the query (GET), or a Parameters resource (POST).
+ * @returns {{source: string, userSign: boolean, systemSign: boolean, patientNotes: boolean, regenerateNarrative: boolean, problems: string[]}}
+ */
+function documentParameters(req) {
+  const out = { source: 'original', formatType: null, userSign: false, systemSign: false, patientNotes: false, regenerateNarrative: false, problems: [] };
+  const given = [];
+  if (req.method === 'POST') {
+    let b = req.body;
+    // a parser in front of the module may have left it as it came
+    if (Buffer.isBuffer(b)) {
+      try {
+        b = fhirJson.parse(b.toString('utf8'));
+      } catch {
+        b = null;
+      }
+    }
+    if (!b || typeof b !== 'object' || b.resourceType !== 'Parameters') {
+      out.problems.push('POST $document with a Parameters resource (application/fhir+json)');
+      return out;
+    }
+    for (const prm of Array.isArray(b.parameter) ? b.parameter : []) {
+      const v = prm?.valueBoolean !== undefined ? prm.valueBoolean : prm?.valueCode !== undefined ? prm.valueCode : prm?.valueString;
+      given.push([prm?.name, v]);
+    }
+  } else {
+    for (const [k, v] of Object.entries(req.query || {})) {
+      if (k !== '_format') {
+        given.push([k, Array.isArray(v) ? v[v.length - 1] : v]);
+      }
+    }
+  }
+  for (const [k, v] of given) {
+    if (k === 'source') {
+      if (v === 'original' || v === 'modified') {
+        out.source = v;
+      } else {
+        out.problems.push(`source is original or modified, not '${v}'`);
+      }
+    } else if (k === 'format-type') {
+      if (DOCUMENT_FORMAT_TYPES.includes(v)) {
+        out.formatType = v;
+      } else {
+        out.problems.push(`format-type is ${DOCUMENT_FORMAT_TYPES.join(', ')}, not '${v}'`);
+      }
+    } else if (DOCUMENT_BOOLEANS[k]) {
+      if (v === true || v === 'true') {
+        out[DOCUMENT_BOOLEANS[k]] = true;
+      } else if (!(v === false || v === 'false')) {
+        out.problems.push(`${k} is true or false, not '${v}'`);
+      }
+    } else {
+      out.problems.push(`$document has no parameter '${k}' (it takes source, format-type, ${Object.keys(DOCUMENT_BOOLEANS).join(', ')})`);
+    }
+  }
+  return out;
+}
+
+/**
+ * What $document should give, when format-type doesn't say: _format (a mime type, or json), else
+ * Accept (by preference). image/png is a VHL's QR code (format-type=shl for an SHL's).
+ * @returns {string|null} json, zip, pdf or vhl; null for nothing it gives
+ */
+function documentFormat(req) {
+  const f = typeof req.query._format === 'string' ? req.query._format.trim().toLowerCase().replace(/ /g, '+') : '';
+  if (f) {
+    return DOCUMENT_MIME[f] || null;
+  }
+  const accept = req.get('Accept');
+  if (!accept) {
+    return 'json';
+  }
+  const wanted = accept.split(',').map((part, i) => {
+    const [type, ...params] = part.trim().toLowerCase().split(';').map(x => x.trim());
+    const q = params.find(x => x.startsWith('q='));
+    return { type, q: q ? Number(q.substring(2)) : 1, i };
+  }).filter(w => w.q > 0).sort((a, b) => b.q - a.q || a.i - b.i);
+  for (const w of wanted) {
+    if (DOCUMENT_MIME[w.type]) {
+      return DOCUMENT_MIME[w.type];
+    }
+  }
+  return null;
+}
 const DEFAULT_MAX_SIZE = 10 * 1024 * 1024;
 const DEFAULT_INTERVAL_SECONDS = 5;
 // a terminology server on this server that isn't there: how often to look again, and how
@@ -270,6 +394,9 @@ class IpsModule {
   constructor(stats, log) {
     this.stats = stats;
     this.router = express.Router();
+    // routes that look up who is asking (library/security/auth) are rate limited, for requests that bring
+    // a login or a token (anonymous requests aren't counted)
+    this.router.use(rateLimit(auth.credentialLimits()));
     this.store = null;
     this.config = null;
     this.queueTimer = null;
@@ -285,7 +412,7 @@ class IpsModule {
     if (log) {
       this.log = log;
     } else {
-      const Logger = require('../library/logger');
+      const Logger = require('../library/server/logger');
       this.log = Logger.getInstance().child({ module: 'ips' });
     }
   }
@@ -320,14 +447,22 @@ class IpsModule {
 
     htmlServer.loadTemplate(TEMPLATE, path.join(__dirname, 'ips-template.html'));
 
-    // the administrator's password is checked the same way as everyone else's: bcrypt against
-    // a hash, made once here, of the configured password
-    this.adminUsername = typeof this.config.adminUsername === 'string' && this.config.adminUsername ? this.config.adminUsername : 'admin';
-    this.adminHash = tokenConfigured(this.config.adminPassword) ? bcrypt.hashSync(this.config.adminPassword, 10) : null;
-    // compared against when a login names no user, so that takes as long as a real one
-    this.dummyHash = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 10);
-    if (!this.adminHash) {
-      this.log.warn('IPS module: no adminPassword configured - nobody can create projects or users');
+    // users and logins are the server's (library/security/auth). The manager of a project, granted on the
+    // projects page or the user's page; and the IPS Project Admins, the users the projects page
+    // offers as managers, given by the administrator on the user's page
+    auth.defineRoles('ips', [{
+      role: 'manager', label: 'Manage project', description: 'The project\'s settings and submission token, and deleting and reprocessing its documents',
+      scope: { label: 'Project', values: () => this.store.projects().map(p => ({ value: String(p.id), label: `${p.code} (${p.name})` })) }
+    }, {
+      role: SUBMITTER, label: 'Submit documents', description: 'Submit documents to the project, when it takes them from approved users',
+      scope: { label: 'Project', values: () => this.store.projects().map(p => ({ value: String(p.id), label: `${p.code} (${p.name})` })) }
+    }, {
+      role: PROJECT_ADMIN, label: 'IPS Project Admin', description: 'Can be made a manager of IPS projects: the projects page offers only these users'
+    }], { title: 'IPS', path: '/ips' });
+    auth.addAdminPage('ips', { label: 'Projects', path: '/ips/admin/projects', description: 'make and remove IPS projects, and give them managers' });
+    auth.addAdminPage('ips', { label: 'Reports', path: '/ips/reports', description: 'the reports projects can run' });
+    if (tokenConfigured(this.config.adminPassword)) {
+      this.log.warn('IPS module: modules.ips.adminPassword is no longer used - the server\'s administrators (auth.administrators) manage the module');
     }
 
     // the terminology server: links to code systems, and the analysis's queries. None
@@ -349,8 +484,8 @@ class IpsModule {
       this.log.warn('IPS module: no txServer configured - code systems will not be linked, and documents will not be analysed');
     }
 
-    // the secret the projects' AI keys are encrypted with: its own, else the session's
-    // (when that is configured - a random one would make the keys unreadable after a restart)
+    // the secret the projects' AI keys are encrypted with: its own, else the module's old
+    // sessionSecret (keys stored before logins moved to the server were encrypted with it)
     this.aiSecret = typeof this.config.aiKeySecret === 'string' && this.config.aiKeySecret ? this.config.aiKeySecret : (this.config.sessionSecret || null);
     if (!this.aiSecret) {
       this.log.warn('IPS module: no aiKeySecret or sessionSecret configured - projects cannot keep their own AI accounts');
@@ -400,31 +535,15 @@ class IpsModule {
   }
 
   /**
-   * The session (login) cookie and CSRF protection - as the testing module has them. The
-   * FHIR API (POST Bundle) is authenticated by a token in a header, not a cookie, so it
-   * gets neither; the pages get this.web, and every form post gets sameOrigin +
-   * this.session + a form parser + this.csrf.
+   * The login session and CSRF protection are the server's (library/security/auth). The FHIR API (POST
+   * Bundle) is authenticated by a token in a header, not a cookie, so it gets neither; the
+   * pages get this.web, and every form post gets sameOrigin + this.session + a form parser +
+   * this.csrf.
    */
   setupSession() {
-    if (!this.config.sessionSecret) {
-      this.log.warn('ips: no sessionSecret configured - using a random one, so logins will not ' +
-        'survive a restart. Set modules.ips.sessionSecret.');
-    }
-    this.session = session({
-      name: 'ips.sid',
-      secret: this.config.sessionSecret || crypto.randomBytes(64).toString('hex'),
-      resave: false,
-      saveUninitialized: false,
-      cookie: {
-        secure: this.config.cookieSecure ?? true,
-        sameSite: 'lax',
-        httpOnly: true,
-        maxAge: 24 * 60 * 60 * 1000
-      }
-    });
-    this.csrf = lusca.csrf({ key: '_csrf' });
-    const csrfIfLoggedIn = (req, res, next) => this.currentUser(req) ? this.csrf(req, res, next) : next();
-    this.web = [this.session, csrfIfLoggedIn];
+    this.session = auth.session;
+    this.csrf = auth.csrf;
+    this.web = auth.web;
     this.form = express.urlencoded({ extended: false, limit: '64kb' });
     // the submission form carries a whole document
     this.bigForm = express.urlencoded({ extended: false, limit: Math.ceil(this.maxSize * 1.5) });
@@ -437,17 +556,11 @@ class IpsModule {
   setupRootRoutes() {
     const r = this.router;
     const h = (name, fn) => (req, res) => this.handle(req, res, name, () => fn(req, res));
-    const loginLimiter = rateLimit({
-      windowMs: 15 * 60 * 1000,
-      limit: this.config.loginAttemptsPerWindow ?? 20,
-      standardHeaders: 'draft-7',
-      legacyHeaders: false,
-      handler: (req, res) => this.sendLogin(req, res, 429, 'Too many login attempts - try again later')
-    });
     const admin = (req, res, next) => {
+      auth.denyFraming(res);
       const user = this.currentUser(req);
       if (!user) {
-        return res.redirect(req.baseUrl + '/login');
+        return res.redirect(auth.loginUrl(req));
       }
       if (!user.isAdmin) {
         return htmlServer.sendErrorResponse(res, TEMPLATE, new Error('Only the administrator can do that'), 403);
@@ -466,11 +579,8 @@ class IpsModule {
     // from an array, so that CodeQL can see the CSRF middleware on every cookie-using route.
     // the processing queue: one for the whole module
     r.get('/queue', ...this.web, h('queue', (req, res) => this.sendQueue(req, res)));
-    r.get('/login', this.session, this.csrf, h('login', (req, res) => this.sendLogin(req, res, 200)));
-    r.post('/login', this.sameOrigin, loginLimiter, this.session, this.form, this.csrf, h('login', (req, res) => this.login(req, res)));
-    r.post('/logout', this.sameOrigin, this.session, this.form, this.csrf, h('logout', (req, res) => {
-      req.session.destroy(() => res.redirect(req.baseUrl || '/'));
-    }));
+    // logging in is the server's: an old link to the module's login page goes there
+    r.get('/login', (req, res) => res.redirect(auth.loginUrl(req, req.baseUrl || '/')));
 
     r.get('/admin/projects', this.session, this.csrf, admin, h('projects', (req, res) => this.sendProjects(req, res)));
     r.post('/admin/projects', this.sameOrigin, this.session, this.form, this.csrf, admin, h('projects', (req, res) => this.saveProject(req, res, null)));
@@ -479,20 +589,13 @@ class IpsModule {
       const p = this.store.projectById(parseInt(req.params.id, 10));
       if (p && this.store.deleteProject(p.id)) {
         this.reports.deleteProject(p.id);
+        auth.setHolders('ips', 'manager', String(p.id), []);
         this.log.info(`IPS module: project '${p.code}' deleted by the administrator`);
       }
       res.redirect(req.baseUrl + '/admin/projects');
     }));
-
-    r.get('/admin/users', this.session, this.csrf, admin, h('users', (req, res) => this.sendUsers(req, res)));
-    r.post('/admin/users', this.sameOrigin, this.session, this.form, this.csrf, admin, h('users', (req, res) => this.saveUser(req, res, null)));
-    r.post('/admin/users/:id', this.sameOrigin, this.session, this.form, this.csrf, admin, h('users', (req, res) => this.saveUser(req, res, req.params.id)));
-    r.post('/admin/users/:id/delete', this.sameOrigin, this.session, this.form, this.csrf, admin, h('users', (req, res) => {
-      if (this.store.deleteUser(parseInt(req.params.id, 10))) {
-        this.log.info(`IPS module: user ${req.params.id} deleted`);
-      }
-      res.redirect(req.baseUrl + '/admin/users');
-    }));
+    // users are the server's
+    r.get('/admin/users', (req, res) => res.redirect('/auth/admin/users'));
   }
 
   /**
@@ -541,15 +644,22 @@ class IpsModule {
     r.get('/lookup', this.session, adminJson, ...this.lookups, h('lookup', (req, res) => this.systemLookup(req, res)));
     r.get('/lookup-vs', this.session, adminJson, ...this.lookups, h('lookup', (req, res) => this.valueSetLookup(req, res)));
     r.get('/StructureDefinition', ...this.web, h('profiles', (req, res) => this.profileList(req, res)));
-    r.get('/StructureDefinition/new', this.session, this.csrf, admin, h('profiles', (req, res) => this.profileEditor(req, res, null)));
     r.post('/StructureDefinition', this.sameOrigin, this.session, json, this.csrf, adminJson, h('profiles', (req, res) => this.profileSave(req, res, null)));
     r.get('/StructureDefinition/:id', profile, ...this.web, h('profile', (req, res) => this.profileRead(req, res)));
-    r.get('/StructureDefinition/:id/edit', profile, this.session, this.csrf, admin, h('profile', (req, res) => this.profileEditor(req, res, req.profile)));
+    // an old link to the full editor (there is no full editor now): the profile's page
+    r.get('/StructureDefinition/:id/edit', profile, (req, res) => res.redirect(`${req.baseUrl}/StructureDefinition/${req.profile.id}`));
+    r.post('/StructureDefinition/:id/title', profile, this.sameOrigin, this.session, this.form, this.csrf, admin, h('profile', (req, res) => this.profileRename(req, res)));
+    r.post('/StructureDefinition/:id/description', profile, this.sameOrigin, this.session, this.form, this.csrf, admin, h('profile', (req, res) => this.profileDescribe(req, res)));
     r.post('/StructureDefinition/:id', profile, this.sameOrigin, this.session, json, this.csrf, adminJson, h('profile', (req, res) => this.profileSave(req, res, req.profile)));
     // one constraint at a time, from the profile's page: add, edit (keeping its key), delete
     r.post('/StructureDefinition/:id/constraint', profile, this.sameOrigin, this.session, json, this.csrf, adminJson, h('profile', (req, res) => this.constraintSave(req, res, null)));
     r.post('/StructureDefinition/:id/constraint/:key', profile, this.sameOrigin, this.session, json, this.csrf, adminJson, h('profile', (req, res) => this.constraintSave(req, res, req.params.key)));
     r.post('/StructureDefinition/:id/constraint/:key/delete', profile, this.sameOrigin, this.session, this.form, this.csrf, admin, h('profile', (req, res) => this.constraintDelete(req, res)));
+    // guided input, one guide at a time: add, edit, delete, and move up or down in its section
+    r.post('/StructureDefinition/:id/guide', profile, this.sameOrigin, this.session, json, this.csrf, adminJson, h('profile', (req, res) => this.guideSave(req, res, null)));
+    r.post('/StructureDefinition/:id/guide/:n', profile, this.sameOrigin, this.session, json, this.csrf, adminJson, h('profile', (req, res) => this.guideSave(req, res, req.params.n)));
+    r.post('/StructureDefinition/:id/guide/:n/delete', profile, this.sameOrigin, this.session, this.form, this.csrf, admin, h('profile', (req, res) => this.guideDelete(req, res)));
+    r.post('/StructureDefinition/:id/guide/:n/move', profile, this.sameOrigin, this.session, this.form, this.csrf, admin, h('profile', (req, res) => this.guideMove(req, res)));
     r.post('/StructureDefinition/:id/delete', profile, this.sameOrigin, this.session, this.form, this.csrf, admin, h('profile', (req, res) => {
       this.store.deleteProfile(req.profileId);
       res.redirect(req.baseUrl + '/StructureDefinition');
@@ -656,7 +766,7 @@ class IpsModule {
     r.post('/view', this.sameOrigin, ...limit, this.form, h('view', (req, res) => this.viewerOpen(req, res)));
     r.get('/view/:token', view, ...this.web, h('view', (req, res) => this.sendView(req, res)));
     r.post('/view/:token', view, this.sameOrigin, ...limit, this.form, h('view', (req, res) => this.viewerPasscode(req, res)));
-    r.post('/view/:token/add', view, this.sameOrigin, ...limit, this.form, h('view', (req, res) => this.viewerAdd(req, res)));
+    r.post('/view/:token/add', view, this.sameOrigin, ...limit, this.session, this.form, auth.csrfIfLoggedIn, h('view', (req, res) => this.viewerAdd(req, res)));
   }
 
   /**
@@ -670,7 +780,8 @@ class IpsModule {
     const r = this.router;
     const h = (name, fn) => (req, res) => this.handle(req, res, name, () => fn(req, res));
     const posting = this.submissionLimiters();
-    const json = express.json({ limit: Math.max(2 * 1024 * 1024, Math.ceil(this.maxSize * 1.5)) });
+    // (numbers in the documents and models kept as they were written: library/fhir/fhir-json)
+    const json = express.json({ limit: Math.max(2 * 1024 * 1024, Math.ceil(this.maxSize * 1.5)), reviver: fhirJson.reviver });
     r.get('/assets/*file', assets.handler);
     r.get('/doc-actions.js', scripts.handler('doc-actions.js'));
     r.get('/compose', ...this.web, h('compose', (req, res) => this.sendComposeChoice(req, res)));
@@ -681,7 +792,9 @@ class IpsModule {
     r.post('/compose/check', this.sameOrigin, ...this.lookups, json, h('compose', (req, res) => this.composeCheck(req, res)));
     r.post('/compose/model', this.sameOrigin, ...this.lookups, json, h('compose', (req, res) => this.composeModel(req, res)));
     r.post('/compose/share', this.sameOrigin, ...posting, json, h('compose', (req, res) => this.composeShare(req, res)));
-    r.post('/compose/submit', this.sameOrigin, ...posting, json, h('compose', (req, res) => this.composeSubmit(req, res)));
+    // a project can take documents from logged in users: for them, a submission rides on the
+    // session, so it carries the CSRF token too (anonymous ones have no session to ride on)
+    r.post('/compose/submit', this.sameOrigin, ...posting, this.session, json, auth.csrfIfLoggedIn, h('compose', (req, res) => this.composeSubmit(req, res)));
   }
 
   setupProjectRoutes() {
@@ -703,12 +816,24 @@ class IpsModule {
     };
     // a manager of the project, or the administrator
     const manager = (req, res, next) => {
+      auth.denyFraming(res);
       const user = this.currentUser(req);
       if (!user) {
-        return res.redirect(req.baseUrl + '/login');
+        return res.redirect(auth.loginUrl(req));
       }
       if (!this.canManage(user, req.project)) {
         return htmlServer.sendErrorResponse(res, TEMPLATE, new Error('You do not manage this project'), 403);
+      }
+      req.user = user;
+      next();
+    };
+
+    // anyone logged in
+    const loggedIn = (req, res, next) => {
+      auth.denyFraming(res);
+      const user = this.currentUser(req);
+      if (!user) {
+        return res.redirect(auth.loginUrl(req));
       }
       req.user = user;
       next();
@@ -734,8 +859,8 @@ class IpsModule {
     r.get('/:code/compose/general', project, ...this.web, h('compose', (req, res) => this.sendCompose(req, res)));
     r.get('/:code/compose/patient', project, ...this.web, h('compose', (req, res) => this.sendPatientEditor(req, res)));
     r.get('/:code/lookup', project, ...this.lookups, h('lookup', (req, res) => this.lookup(req, res)));
-    r.post('/:code/compose', project, this.sameOrigin, ...posting, this.session, express.json({ limit: '2mb' }), h('compose', (req, res) => this.compose(req, res)));
-    r.post('/:code/submit', project, this.sameOrigin, ...posting, this.session, this.bigForm, h('submit', (req, res) => this.submitForm(req, res)));
+    r.post('/:code/compose', project, this.sameOrigin, ...posting, this.session, express.json({ limit: '2mb', reviver: fhirJson.reviver }), auth.csrfIfLoggedIn, h('compose', (req, res) => this.compose(req, res)));
+    r.post('/:code/submit', project, this.sameOrigin, ...posting, this.session, this.bigForm, auth.csrfIfLoggedIn, h('submit', (req, res) => this.submitForm(req, res)));
     r.get('/:code/settings', project, this.session, this.csrf, manager, h('settings', (req, res) => this.sendSettings(req, res)));
     // the reports (reports.js), for this project's documents
     r.get('/:code/reports', project, ...this.web, h('reports', (req, res) => this.sendProjectReports(req, res)));
@@ -745,10 +870,15 @@ class IpsModule {
 
     // the token before the body: a submission without it is refused before anything is read,
     // and the body is read no bigger than maxSize (the server's own parsers leave /ips alone)
-    const submitter = (req, res, next) => {
-      if (tokenConfigured(req.project.token) && !tokenMatches(req.project.token, this.suppliedToken(req))) {
-        res.set('WWW-Authenticate', 'Bearer');
-        return this.sendOutcome(res, 401, 'login', 'This project requires its submission token in the Authorization header');
+    const submitter = async (req, res, next) => {
+      // on the API, a user is the owner of an API token: never a session cookie
+      const p = this.submitAccess(req.project).users ? await auth.principal(req) : null;
+      const problem = this.submissionProblem(req, req.project, this.suppliedToken(req), p && p.via === 'token' ? p : null, 'api');
+      if (problem) {
+        if (problem.status === 401) {
+          res.set('WWW-Authenticate', 'Bearer');
+        }
+        return this.sendOutcome(res, problem.status, problem.status === 401 ? 'login' : 'forbidden', problem.message);
       }
       next();
     };
@@ -764,7 +894,17 @@ class IpsModule {
     r.get('/:code/Bundle/:id', project, ...this.web, h('read', (req, res) => this.read(req, res)));
     // sharing: anyone who can read the document (same origin, and rate limited as
     // submissions are, since each share stores a copy on the SHL server)
-    r.post('/:code/Bundle/:id/share', project, this.sameOrigin, ...posting, this.form, h('share', (req, res) => this.share(req, res)));
+    // a logged in user can sign what they share (signUser): their post rides on the session, so it carries the CSRF token
+    r.post('/:code/Bundle/:id/share', project, this.sameOrigin, ...posting, this.session, this.form, auth.csrfIfLoggedIn, h('share', (req, res) => this.share(req, res)));
+    // a signed copy of the document (the original, or the modified copy), for the source view's downloads
+    r.post('/:code/Bundle/:id/signed', project, this.sameOrigin, ...posting, this.session, express.json({ limit: '16kb' }), auth.csrfIfLoggedIn,
+      h('signed', (req, res) => this.signed(req, res)));
+    // the patient's comment on the document: anyone logged in can write it
+    r.post('/:code/Bundle/:id/comment', project, this.sameOrigin, this.session, this.form, this.csrf, loggedIn, h('comment', (req, res) => this.savePatientComment(req, res)));
+    // $document: the document as the source view's banner gives it, on the API (same rate limit as sharing)
+    const parameters = express.json({ type: ['application/fhir+json', 'application/json'], limit: '64kb' });
+    r.get('/:code/Bundle/:id/\\$document', project, ...posting, h('document', (req, res) => this.documentOperation(req, res)));
+    r.post('/:code/Bundle/:id/\\$document', project, ...posting, parameters, h('document', (req, res) => this.documentOperation(req, res)));
     r.post('/:code/Bundle/:id/delete', project, this.sameOrigin, this.session, this.form, this.csrf, manager, h('delete', (req, res) => {
       const id = docId(req.params.id);
       if (!this.store.delete(id, req.project.id)) {
@@ -1175,7 +1315,7 @@ class IpsModule {
     const notes = [];
     // the analysed copy starts as the master, and the steps adorn it; whatever they managed
     // is kept, even when one of them fails
-    row.analysed = stripChecks(structuredClone(row.bundle));
+    row.analysed = stripChecks(fhirJson.clone(row.bundle));
     this.store.clearResults(row.id);
     for (const step of this.steps) {
       this.store.saveStepStatus(row.id, step.name, 'waiting');
@@ -1224,7 +1364,7 @@ class IpsModule {
    * (it failed, or the server stopped while it ran).
    */
   dailyReport({since, now}) {
-    const {plural} = require('../library/daily-report');
+    const {plural} = require('../library/server/daily-report');
     const was = (n) => n === 1 ? 'was' : 'were';
     const sentences = [];
     if (this.stats) {
@@ -1305,7 +1445,7 @@ class IpsModule {
   }
 
   sendJson(res, status, body) {
-    res.status(status).set('Content-Type', FHIR_JSON).send(JSON.stringify(body, null, 2));
+    res.status(status).set('Content-Type', FHIR_JSON).send(fhirJson.stringify(body, null, 2));
   }
 
   sendOutcome(res, status, code, messages) {
@@ -1331,6 +1471,8 @@ class IpsModule {
     const user = this.currentUser(req);
     return {
       base: req.baseUrl,
+      // the page, for logging in and out and coming back to it
+      here: auth.safeReturn(req.method === 'GET' ? req.originalUrl : req.baseUrl, req.baseUrl),
       user,
       csrf: res.locals._csrf,
       canManage: req.project ? this.canManage(user, req.project) : false,
@@ -1419,7 +1561,7 @@ class IpsModule {
     const v = req.view;
     const projects = this.store.projects().map(p => {
       const full = this.store.projectByCode(p.code);
-      return { code: p.code, name: p.name, needsToken: tokenConfigured(full?.token), ai: full ? this.store.projectAi(full).enabled === true : false };
+      return { code: p.code, name: p.name, ...this.submitOffer(full, auth.currentUser(req)), ai: full ? this.store.projectAi(full).enabled === true : false };
     });
     // the same document already here: the same Bundle.identifier
     const duplicates = (v.result.documents || []).map(d => {
@@ -1444,11 +1586,12 @@ class IpsModule {
       return this.sendView(req, res, 'Choose a project to add the document to', 400);
     }
     const supplied = typeof req.body.token === 'string' ? req.body.token.trim() : '';
-    if (tokenConfigured(project.token) && !tokenMatches(project.token, supplied)) {
-      return this.sendView(req, res, `The submission token for ${project.name} is missing or wrong`, 401);
+    const problem = this.submissionProblem(req, project, supplied, auth.currentUser(req), 'web');
+    if (problem) {
+      return this.sendView(req, res, `${project.name}: ${problem.message}`, problem.status);
     }
-    const bundle = structuredClone(doc.bundle);
-    if (Buffer.byteLength(JSON.stringify(bundle), 'utf8') > this.maxSize) {
+    const bundle = fhirJson.clone(doc.bundle);
+    if (Buffer.byteLength(fhirJson.stringify(bundle), 'utf8') > this.maxSize) {
       return this.sendView(req, res, `Documents can't be bigger than ${this.maxSize} bytes`, 413);
     }
     const problems = validateDocument(bundle);
@@ -1550,17 +1693,26 @@ class IpsModule {
     if (!doc) {
       return fail(409, `Document ${id} has not been processed yet, so there is no modified copy to share`);
     }
-    const label = row.patient_name ? `Patient Health Document for ${row.patient_name}` : 'Patient Health Document';
+    // signed, and with the patient's comments, if the user asked (the source view's choices)
+    const wanted = { user: isOn(req.body.signUser), system: isOn(req.body.signSystem), comments: isOn(req.body.comments), narrative: isOn(req.body.narrative) };
+    let shared = doc;
+    if (wanted.user || wanted.system || wanted.comments || wanted.narrative) {
+      try {
+        shared = await this.preparedCopy(req, row, doc, wanted);
+      } catch (e) {
+        return fail(e.status || 500, e.message);
+      }
+    }
     let out;
     try {
-      // the QR opens this server's viewer, unless the configuration names another
-      out = await this.shl.share(doc, { kind, host: req.get('host'), label, viewer: this.viewer ? this.viewerUrl(req) : undefined });
+      out = await this.shareCopy(req, row, shared, kind);
       out.source = source;
     } catch (e) {
       this.log.error(`IPS module: document ${id} could not be shared as ${kind}: ${e.message}`);
       return fail(502, e.message);
     }
-    this.log.info(`IPS module: document ${id} in '${req.project.code}' shared (${source}) as ${kind.toUpperCase()} (${out.bytes} bytes, until ${out.expires})`);
+    const how = [wanted.narrative ? 'narrative regenerated' : null, wanted.user || wanted.system ? 'signed' : null, wanted.comments ? 'with patient comments' : null].filter(Boolean);
+    this.log.info(`IPS module: document ${id} in '${req.project.code}' shared (${[source, ...how].join(', ')}) as ${kind.toUpperCase()} (${out.bytes} bytes, until ${out.expires})`);
     if (json) {
       return res.json(out);
     }
@@ -1568,81 +1720,355 @@ class IpsModule {
       render.renderShare(req.project, row, out, this.ctx(req, res)), Date.now(), req);
   }
 
+  /** Share a copy of a document as an SHL or VHL (the shl module): {kind, link, qr (SVG), text, expires, bytes} */
+  async shareCopy(req, row, doc, kind) {
+    const label = row.patient_name ? `Patient Health Document for ${row.patient_name}` : 'Patient Health Document';
+    // the QR opens this server's viewer, unless the configuration names another
+    return this.shl.share(doc, { kind, host: req.get('host'), label, viewer: this.viewer ? this.viewerUrl(req) : undefined });
+  }
+
+  // ---- $document ----
+
+  /**
+   * $document on a stored document (GET, or POST with a Parameters resource): the document as the
+   * source view's banner gives it - signed, with the patient's comments, the narrative regenerated
+   * (preparedCopy) - as JSON, a ZIP, a PDF, or an SHL/VHL QR code (image/png), by the format-type
+   * parameter, else _format or Accept (image/png is a VHL's QR code).
+   * Its OperationDefinition is ips/OperationDefinition-ips-document.json.
+   */
+  async documentOperation(req, res) {
+    const id = docId(req.params.id);
+    const row = this.store.read(id, req.project.id);
+    if (!row) {
+      return this.sendOutcome(res, 404, 'not-found', `No Bundle with id '${req.params.id}'`);
+    }
+    const p = documentParameters(req);
+    if (p.problems.length > 0) {
+      return this.sendOutcome(res, 400, 'invalid', p.problems);
+    }
+    // format-type, when given, decides (over Accept and _format)
+    const format = p.formatType || documentFormat(req);
+    if (!format) {
+      return this.sendOutcome(res, 406, 'not-supported', `$document gives ${DOCUMENT_ACCEPTS}: not ${req.query._format || req.get('Accept')} (or use format-type)`);
+    }
+    const modified = p.source === 'modified';
+    const doc = modified ? row.analysed : row.bundle;
+    if (!doc) {
+      return this.sendOutcome(res, 409, 'conflict', `Document ${id} has not been processed yet, so there is no modified copy`);
+    }
+    if ((format === 'shl' || format === 'vhl') && !this.shl) {
+      return this.sendOutcome(res, 404, 'not-supported', 'Sharing is not configured on this server (modules.ips.shl)');
+    }
+    // on the API, the user who signs is the owner of an API token: never a session cookie
+    let principal = null;
+    if (p.userSign) {
+      const who = await auth.principal(req);
+      principal = who && who.via === 'token' ? who : null;
+    }
+    const wanted = { user: p.userSign, system: p.systemSign, comments: p.patientNotes, commentsIfAny: true, narrative: p.regenerateNarrative, principal };
+    let out = doc;
+    if (wanted.user || wanted.system || wanted.comments || wanted.narrative) {
+      try {
+        out = await this.preparedCopy(req, row, doc, wanted);
+      } catch (e) {
+        const status = e.status || 500;
+        return this.sendOutcome(res, status, OUTCOME_CODES[status] || 'exception', e.message);
+      }
+    }
+    const signed = wanted.user || wanted.system;
+    const name = `ips-${req.project.code}-${row.id}${modified ? '-modified' : ''}${signed ? '-signed' : ''}`;
+    const how = [modified ? 'modified' : 'original', wanted.narrative ? 'narrative regenerated' : null, signed ? 'signed' : null, wanted.comments ? 'patient notes' : null].filter(Boolean).join(', ');
+    this.log.info(`IPS module: $document on ${row.id} in '${req.project.code}' as ${format} (${how})`);
+    res.set('Cache-Control', 'no-store');
+    if (format === 'json') {
+      return this.sendJson(res, 200, out);
+    }
+    const json = fhirJson.stringify(out, null, 2);
+    if (format === 'zip') {
+      res.set('Content-Disposition', `attachment; filename="${name}.zip"`);
+      return res.status(200).type('application/zip').send(exporter.zip([{ name: `${name}.json`, data: json }]));
+    }
+    if (format === 'pdf') {
+      res.set('Content-Disposition', `attachment; filename="${name}.pdf"`);
+      return res.status(200).type('application/pdf').send(await exporter.pdf(out, json, name));
+    }
+    // shl, vhl: the QR code as a PNG; what it carries, and until when, in headers
+    let shared;
+    try {
+      shared = await this.shareCopy(req, row, out, format);
+    } catch (e) {
+      this.log.error(`IPS module: $document on ${row.id} could not be shared as ${format}: ${e.message}`);
+      return this.sendOutcome(res, 502, 'transient', e.message);
+    }
+    res.set('X-Health-Link', shared.text);
+    res.set('X-Health-Link-Manifest', shared.link);
+    res.set('X-Health-Link-Expires', shared.expires);
+    return res.status(200).type('image/png').send(qrPng(shared.text));
+  }
+
+  // ---- signing ----
+
+  /**
+   * A copy of a document as the source view's choices ask: {source: 'original' | 'modified',
+   * user: bool, system: bool, comments: bool, narrative: bool} -> the document (JSON), with the
+   * narrative regenerated, signed, and/or with the patient's comments (preparedCopy). Not kept.
+   */
+  async signed(req, res) {
+    const id = docId(req.params.id);
+    const row = this.store.read(id, req.project.id);
+    if (!row) {
+      return res.status(404).json({ error: `No document with id '${req.params.id}'` });
+    }
+    const b = req.body && typeof req.body === 'object' ? req.body : {};
+    const modified = b.source === 'modified';
+    const doc = modified ? row.analysed : row.bundle;
+    if (!doc) {
+      return res.status(409).json({ error: `Document ${id} has not been processed yet, so there is no modified copy to sign` });
+    }
+    const wanted = { user: b.user === true, system: b.system === true, comments: b.comments === true, narrative: b.narrative === true };
+    if (!wanted.user && !wanted.system && !wanted.comments && !wanted.narrative) {
+      return res.status(400).json({ error: 'Say who signs (the user, the system, or both), or ask for the patient\'s comments, or the narrative regenerated' });
+    }
+    let signed;
+    try {
+      signed = await this.preparedCopy(req, row, doc, wanted);
+    } catch (e) {
+      return res.status(e.status || 500).json({ error: e.message });
+    }
+    const signers = [wanted.user ? 'the user' : null, wanted.system ? 'the system' : null].filter(Boolean);
+    this.log.info(`IPS module: document ${id} in '${req.project.code}' copied (${modified ? 'modified' : 'original'})` + (wanted.narrative ? ', narrative regenerated' : '') +
+      (signers.length ? `, signed by ${signers.join(' and ')}` : '') + (wanted.comments ? ', with the patient\'s comments' : ''));
+    res.set('Cache-Control', 'no-store');
+    return this.sendJson(res, 200, signed);
+  }
+
+  /**
+   * A copy of a document for download or sharing, as the source view's choices ask, in this order:
+   * with the patient's comments (wanted.comments), any patient notes section (LOINC 51855-5) the
+   * document has is removed; the narrative is regenerated (wanted.narrative), as the narrative step
+   * does it; it is signed (wanted.user, wanted.system: signedCopy); then the comments go in as the
+   * first section - after signing, so they are not signed. Throws an error with a status as
+   * signedCopy does, 409 when comments are asked for and there are none (unless wanted.commentsIfAny:
+   * then there are none to add), and 422 when the narrative can't be generated. wanted.principal:
+   * who signs as the user (signedCopy)
+   */
+  async preparedCopy(req, row, doc, wanted) {
+    let comment = null;
+    if (wanted.comments) {
+      comment = this.store.patientComment(row.id);
+      if (!comment && !wanted.commentsIfAny) {
+        throw Object.assign(new Error(`Document ${row.id} has no patient comments to include`), { status: 409 });
+      }
+      if (comment) {
+        doc = patientComments.removePatientNotes(doc);
+      }
+    }
+    if (wanted.narrative) {
+      doc = fhirJson.clone(doc);
+      try {
+        await generateNarrative(doc, this);
+      } catch (e) {
+        throw Object.assign(new Error(`The narrative could not be generated: ${e.message}`), { status: 422 });
+      }
+    }
+    if (wanted.user || wanted.system) {
+      doc = await this.signedCopy(req, doc, wanted);
+    }
+    if (comment) {
+      try {
+        doc = patientComments.addPatientComments(doc, comment.markdown);
+      } catch (e) {
+        throw Object.assign(new Error(e.message), { status: 422 });
+      }
+    }
+    return doc;
+  }
+
+  /**
+   * Who can sign the documents a request's page shows (the source view's Sign choices): the
+   * logged in user with a key pair of a type signatures.js can use, and the system with one.
+   * null when the key store isn't on
+   * @returns {{types: string[], user: {name: string, keyId: string|null}|null, system: {keyId: string|null}}|null}
+   */
+  signingState(req) {
+    // no key store, or no public URL for the keys' links (signedCopy): no signing
+    if (!keystore.initialized || !auth.configuredUrl()) {
+      return null;
+    }
+    const types = signatures.signingKeyTypes;
+    const me = auth.currentUser(req);
+    const userKey = me ? keystore.usableKey(me.id, types) : null;
+    const systemKey = keystore.usableKey(keystore.SYSTEM, types);
+    return {
+      types,
+      user: me ? { name: me.name || me.login, keyId: userKey ? userKey.key_id : null } : null,
+      system: { keyId: systemKey ? systemKey.key_id : null }
+    };
+  }
+
+  /**
+   * Sign a copy of a document with signatures.js sign(): the logged in user's key pair, the
+   * system's, or both - the first of signatures.signingKeyTypes each has. The system signs for
+   * anyone, but no more often than modules.ips.signing.systemSeconds (10) apart for any one
+   * address. Throws an error with a status (401, 404, 409, 422, 429, 500, 503) when it can't
+   */
+  async signedCopy(req, doc, wanted) {
+    const err = (status, message) => Object.assign(new Error(message), { status });
+    if (!keystore.initialized) {
+      throw err(404, 'Signing is not available on this server: the key store is off');
+    }
+    // the keys' permalinks go into signed documents: from the configuration only, never from the
+    // request, whose Host header anyone can set - a signed document must not point at their site
+    const base = auth.configuredUrl();
+    if (!base) {
+      throw err(503, 'Signing is not available on this server: it has no public URL (auth.publicUrl, or hostName) for the keys\' links');
+    }
+    const types = signatures.signingKeyTypes;
+    const words = types.map(t => keystore.KEY_TYPES[t]?.label || t).join(' or ');
+    const provider = new KeyStoreKeyProvider(keystore);
+    const signer = (loaded, identity = null) => ({
+      key: provider.describe(loaded.row),
+      privateKey: loaded.privateKey,
+      url: `${base}/keys/key/${encodeURIComponent(loaded.row.key_id)}`,
+      identity
+    });
+    const purpose = 'ips:sign-document';
+    let user = null;
+    let system = null;
+    // the user: the session's (the web page), or the one the API names (wanted.principal: the owner of an API token, or null)
+    const me = wanted.user ? (wanted.principal !== undefined ? wanted.principal : auth.currentUser(req)) : null;
+    if (wanted.user) {
+      if (!me) {
+        throw err(401, wanted.principal !== undefined ? 'user-sign needs an API token (Authorization: Bearer ...) for the user who signs' : 'Log in to sign as yourself');
+      }
+      const loaded = keystore.loadPrivateKey({ owner: me.id, types, purpose, actor: me.id });
+      if (!loaded) {
+        throw err(409, `You have no ${words} key pair to sign with: make one on your keys page (/keys/mine)`);
+      }
+      // signing as yourself identifies you in the signature
+      const u = auth.user(me.id);
+      user = signer(loaded, { name: me.name || me.login, login: me.login, email: (u && u.email) || null });
+    }
+    if (wanted.system) {
+      const wait = this.systemSigningWait(req.ip);
+      if (wait > 0) {
+        throw err(429, `The system signs a document for you no more than once every ${this.systemSigningSeconds()} seconds: try again in ${wait} second${wait === 1 ? '' : 's'}`);
+      }
+      const loaded = keystore.loadPrivateKey({ owner: keystore.SYSTEM, types, purpose, actor: me ? me.id : null });
+      if (!loaded) {
+        throw err(409, `The system has no ${words} key pair to sign with`);
+      }
+      system = signer(loaded);
+    }
+    let signed;
+    try {
+      signed = await withTimeout(signatures.sign(fhirJson.clone(doc), { user, system }, { log: this.log }),
+        this.signTimeoutMs || SIGN_TIMEOUT_MS, `it took more than ${(this.signTimeoutMs || SIGN_TIMEOUT_MS) / 1000} seconds`);
+    } catch (e) {
+      throw err(422, `The document could not be signed: ${e.message}`);
+    }
+    if (!signed || typeof signed !== 'object' || signed.resourceType !== 'Bundle') {
+      this.log.error('IPS module: signatures.sign() did not return a Bundle');
+      throw err(500, 'Signing did not give a document back');
+    }
+    return signed;
+  }
+
+  systemSigningSeconds() {
+    const s = this.config.signing?.systemSeconds;
+    return Number.isFinite(s) && s >= 0 ? s : DEFAULT_SYSTEM_SIGNING_SECONDS;
+  }
+
+  /** Seconds until this address may have the system sign again (0: now, and the time is taken) */
+  systemSigningWait(ip) {
+    const gap = this.systemSigningSeconds() * 1000;
+    if (gap <= 0) {
+      return 0;
+    }
+    const now = Date.now();
+    this.systemSigned = this.systemSigned || new Map();
+    // forget the addresses whose wait is long over, so the map stays small
+    if (this.systemSigned.size > 10000) {
+      for (const [k, t] of this.systemSigned) {
+        if (now - t >= gap) {
+          this.systemSigned.delete(k);
+        }
+      }
+    }
+    const last = this.systemSigned.get(ip || '');
+    if (last !== undefined && now - last < gap) {
+      return Math.ceil((gap - (now - last)) / 1000);
+    }
+    this.systemSigned.set(ip || '', now);
+    return 0;
+  }
+
   // ---- users ----
 
   /**
-   * Who is logged in, with the projects they manage as they are now (not as they were at
-   * login, so taking a project away, or deleting the user, takes effect at once).
+   * Who is logged in (library/security/auth), with the projects they manage as they are now (not as
+   * they were at login, so taking a project away, or disabling the user, takes effect at once).
+   * projects: the ids; allProjects: a manager of every project
    */
   currentUser(req) {
-    const s = req.session;
-    if (!s) {
+    const p = auth.currentUser(req);
+    if (!p) {
       return null;
     }
-    if (s.ipsAdmin) {
-      return { name: 'Administrator', login: this.adminUsername, isAdmin: true, projects: [] };
-    }
-    if (s.ipsUserId) {
-      const u = this.store.userById(s.ipsUserId);
-      if (u) {
-        return { id: u.id, name: u.name, login: u.login, isAdmin: false, projects: this.store.managedProjectIds(u.id) };
-      }
-    }
-    return null;
+    const scopes = p.scopes('ips', 'manager');
+    return {
+      id: p.id, name: p.name, login: p.login, isAdmin: p.isAdmin,
+      allProjects: scopes.includes(''),
+      projects: scopes.filter(x => /^\d+$/.test(x)).map(x => parseInt(x, 10))
+    };
   }
 
   canManage(user, project) {
-    return !!user && (user.isAdmin || user.projects.includes(project.id));
+    return !!user && (user.isAdmin || user.allProjects || user.projects.includes(project.id));
   }
 
-  sendLogin(req, res, status, error) {
-    res.status(status);
-    this.sendHtml(res, 'Login', render.renderLogin({ base: req.baseUrl, csrf: res.locals._csrf }, error), Date.now());
-  }
-
-  async login(req, res) {
-    const login = typeof req.body.login === 'string' ? req.body.login.trim() : '';
-    const password = typeof req.body.password === 'string' ? req.body.password : '';
-    // for the log: no control characters, no novel
-    const shown = login.replace(/[^\x20-\x7e]/g, '?').substring(0, 64);
-    let ok = false;
-    const regenerate = () => new Promise((resolve, reject) => req.session.regenerate(e => e ? reject(e) : resolve()));
-    if (login === this.adminUsername) {
-      if (this.adminHash && await bcrypt.compare(password, this.adminHash)) {
-        await regenerate();
-        req.session.ipsAdmin = true;
-        ok = true;
-      }
-    } else {
-      const user = login ? this.store.userByLogin(login) : null;
-      // the comparison is made whether or not there is such a user, so the time taken
-      // doesn't say which usernames exist
-      if (await bcrypt.compare(password, user ? user.password_hash : this.dummyHash) && user) {
-        await regenerate();
-        req.session.ipsUserId = user.id;
-        ok = true;
+  /** The projects (store.projects()), each with its managers from the server's users */
+  projectsWithManagers() {
+    const users = new Map(auth.users().map(u => [u.id, u]));
+    const byScope = new Map();
+    for (const h of auth.allHolders('ips', 'manager')) {
+      const u = users.get(h.user_id);
+      if (u) {
+        if (!byScope.has(h.scope)) {
+          byScope.set(h.scope, []);
+        }
+        byScope.get(h.scope).push({ id: u.id, login: u.login, name: u.name || u.login });
       }
     }
-    if (!ok) {
-      this.log.info(`IPS module: failed login for '${shown}' from ${req.ip}`);
-      return this.sendLogin(req, res, 401, 'Unknown username or wrong password');
-    }
-    this.log.info(`IPS module: '${shown}' logged in from ${req.ip}`);
-    res.redirect(req.baseUrl || '/');
+    return this.store.projects().map(p => ({ ...p, managers: byScope.get(String(p.id)) || [] }));
   }
 
   // ---- administration: projects and users ----
 
   sendProjects(req, res, message, status = 200) {
     res.status(status);
-    this.sendHtml(res, 'IPS Projects', render.renderProjects(this.store.projects(), this.store.users(), this.ctx(req, res), message), Date.now());
+    this.sendHtml(res, 'IPS Projects', render.renderProjects(this.projectsWithManagers(), this.managerCandidates(), this.ctx(req, res), message), Date.now());
+  }
+
+  /** The users the projects page offers as managers: enabled, with the IPS Project Admin role */
+  managerCandidates() {
+    const ids = new Set(auth.allHolders('ips', PROJECT_ADMIN).map(h => h.user_id));
+    return auth.users().filter(u => u.enabled && ids.has(u.id));
   }
 
   saveProject(req, res, id) {
     const code = typeof req.body.code === 'string' ? req.body.code.trim().toLowerCase() : '';
     const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
     const description = typeof req.body.description === 'string' ? req.body.description.trim() : '';
-    const managers = [].concat(req.body.manager || []).filter(m => /^\d{1,9}$/.test(m)).map(m => parseInt(m, 10));
+    // an IPS Project Admin, or someone who manages the project already (kept, though they no
+    // longer have the role, until they are taken off)
+    const allowed = new Set(this.managerCandidates().map(u => u.id));
+    if (id !== null) {
+      for (const uid of auth.holders('ips', 'manager', String(parseInt(id, 10)))) {
+        allowed.add(uid);
+      }
+    }
+    const managers = [].concat(req.body.manager || []).filter(m => /^\d{1,9}$/.test(m)).map(m => parseInt(m, 10)).filter(m => allowed.has(m));
     let problem = null;
     if (id === null && (!CODE_RE.test(code) || RESERVED.has(code))) {
       problem = 'The code must be 2-32 lower case letters, digits and hyphens, starting with a letter or digit' +
@@ -1668,49 +2094,14 @@ class IpsModule {
         return this.sendProjects(req, res, 'That project no longer exists', 404);
       }
     }
-    this.store.setProjectManagers(projectId, managers);
+    auth.setHolders('ips', 'manager', String(projectId), managers, req.user.login);
     res.redirect(req.baseUrl + '/admin/projects');
-  }
-
-  sendUsers(req, res, message, status = 200) {
-    res.status(status);
-    this.sendHtml(res, 'IPS Users', render.renderUsers(this.store.users(), this.ctx(req, res), message), Date.now());
-  }
-
-  async saveUser(req, res, id) {
-    const login = typeof req.body.login === 'string' ? req.body.login.trim() : '';
-    const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
-    const password = typeof req.body.password === 'string' ? req.body.password : '';
-    let problem = null;
-    if (id === null && !/^[A-Za-z0-9._@-]{1,64}$/.test(login)) {
-      problem = 'The username must be 1-64 letters, digits, or . _ @ -';
-    } else if (id === null && login === this.adminUsername) {
-      problem = `'${login}' is the administrator's login`;
-    } else if (!name || name.length > 100) {
-      problem = 'A name is required (up to 100 characters)';
-    } else if ((id === null || password) && password.length < 8) {
-      problem = 'Passwords must be at least 8 characters';
-    }
-    if (problem) {
-      return this.sendUsers(req, res, problem, 400);
-    }
-    const hash = password ? await bcrypt.hash(password, 10) : null;
-    if (id === null) {
-      if (this.store.userByLogin(login)) {
-        return this.sendUsers(req, res, `There is already a user '${login}'`, 409);
-      }
-      this.store.createUser(login, name, hash);
-      this.log.info(`IPS module: user '${login}' created`);
-    } else if (!this.store.updateUser(parseInt(id, 10), name, hash)) {
-      return this.sendUsers(req, res, 'That user no longer exists', 404);
-    }
-    res.redirect(req.baseUrl + '/admin/users');
   }
 
   // ---- a project's settings ----
 
   projectWithManagers(project) {
-    return { ...project, managers: (this.store.projects().find(p => p.id === project.id) || {}).managers || [] };
+    return { ...project, managers: (this.projectsWithManagers().find(p => p.id === project.id) || {}).managers || [] };
   }
 
   sendSettings(req, res, message, status = 200) {
@@ -1726,13 +2117,24 @@ class IpsModule {
       render.renderSettings(this.projectWithManagers(req.project), this.ctx(req, res), message, {
         ai, serverDefault: !!(this.config.ai?.apiKey && this.config.ai?.model), canKeep: !!this.aiSecret,
         serverModel: this.config.ai?.model || null, dailyCap: Number.isInteger(this.config.ai?.dailyCap) ? this.config.ai.dailyCap : 50,
-        serverNarrative: this.config.ai?.sendNarrative === true, usage
+        serverNarrative: this.config.ai?.sendNarrative === true, usage,
+        // the users approved to submit (the ips submitter role, for this project or every project)
+        approved: [...new Set([...auth.holders('ips', SUBMITTER, String(req.project.id)), ...auth.holders('ips', SUBMITTER, '')])]
+          .map(id => auth.user(id)).filter(u => u && u.enabled)
       }), Date.now(), req);
   }
 
   saveSettings(req, res) {
     if (req.body.form === 'ai') {
       return this.saveAiSettings(req, res);
+    }
+    if (req.body.form === 'users') {
+      const mode = req.body.users === 'any' || req.body.users === 'approved' ? req.body.users : '';
+      this.store.setProjectSubmitUsers(req.project.id, mode);
+      this.log.info(`IPS module: users who may submit to '${req.project.code}' set to ${mode || 'none'} by ${req.user.name}`);
+      req.project = this.store.projectById(req.project.id);
+      return this.sendSettings(req, res, mode === 'any' ? 'Any logged in user can now submit documents'
+        : mode === 'approved' ? 'Users approved by the administrator can now submit documents' : 'Users can no longer submit documents as themselves');
     }
     let token = typeof req.body.token === 'string' ? req.body.token.trim() : '';
     if (req.body.generate === '1') {
@@ -1744,7 +2146,8 @@ class IpsModule {
     this.store.setProjectToken(req.project.id, token || null);
     this.log.info(`IPS module: submission token for '${req.project.code}' ${token ? 'set' : 'cleared'} by ${req.user.name}`);
     req.project = this.store.projectById(req.project.id);
-    this.sendSettings(req, res, token ? 'The token has been set' : 'The token has been cleared; anyone can submit');
+    this.sendSettings(req, res, token ? 'The token has been set'
+      : this.submitAccess(req.project).users ? 'The token has been cleared; only users can submit' : 'The token has been cleared; anyone can submit');
   }
 
   /** The AI assessment settings: on/off, the account (its key encrypted), the daily cap. */
@@ -1820,8 +2223,94 @@ class IpsModule {
   receive(req, bundle, source) {
     const now = Date.now();
     const id = this.store.insert(req.project.id, bundle, { ip: req.ip, source, receivedMs: now });
-    this.log.info(`IPS module: document ${id} received in '${req.project.code}' (${source}, ${bundle.entry.length} entries)`);
+    // the user it came from, when a user was what let it in (submissionProblem)
+    const who = req.submitter ? `${req.submitter.name} (${req.submitter.login})` : null;
+    if (who) {
+      this.store.setSubmittedBy(id, who);
+    }
+    this.log.info(`IPS module: document ${id} received in '${req.project.code}' (${source}, ${bundle.entry.length} entries${who ? `, from ${who}` : ''})`);
     return { id, bundle };
+  }
+
+  /**
+   * Who may submit to a project. token: the project has a submission token; users: '' (no
+   * users), 'any' (any logged in user), 'approved' (users with the ips submitter role for the
+   * project - or who manage it). A project with neither is open to anyone. With both, either
+   * will do
+   */
+  submitAccess(p) {
+    const users = p && (p.submit_users === 'any' || p.submit_users === 'approved') ? p.submit_users : '';
+    const token = !!p && tokenConfigured(p.token);
+    return { token, users, open: !token && !users };
+  }
+
+  /** May this user (a Principal, or null) submit to the project as a user? */
+  userMaySubmit(p, who) {
+    const a = this.submitAccess(p);
+    if (!who || !who.id || !a.users) {
+      return false;
+    }
+    return a.users === 'any' || who.has('ips', SUBMITTER, String(p.id)) || who.has('ips', 'manager', String(p.id));
+  }
+
+  /**
+   * Check a submission against the project's rules: the token it carries (supplied), or the user
+   * (who: from the session on the pages, from an API token on the API). Sets req.submitter to
+   * the user when a user was what let it in.
+   * @param {'api'|'web'} channel - for the wording
+   * @returns {null|{status: number, message: string}} null when it may go ahead
+   */
+  submissionProblem(req, p, supplied, who, channel) {
+    const a = this.submitAccess(p);
+    req.submitter = null;
+    if (a.open) {
+      return null;
+    }
+    if (a.token && supplied && tokenMatches(p.token, supplied)) {
+      return null;
+    }
+    if (a.users && who && who.id) {
+      if (this.userMaySubmit(p, who)) {
+        req.submitter = who;
+        return null;
+      }
+      if (!a.token || !supplied) {
+        return { status: 403, message: 'You have not been approved to submit documents to this project: the server\'s administrator approves users' };
+      }
+    }
+    return { status: 401, message: this.submitNeeds(p, channel) };
+  }
+
+  /** What a submission to the project needs, as a message */
+  submitNeeds(p, channel) {
+    const a = this.submitAccess(p);
+    const users = a.users === 'approved' ? 'a logged in user who has been approved' : 'a logged in user';
+    if (channel === 'api') {
+      if (!a.users) {
+        return 'This project requires its submission token in the Authorization header';
+      }
+      return `This project requires ${a.token ? 'its submission token, or ' : ''}${users}: send ${a.token ? 'the token, or ' : ''}the user's API token (made on their account page) as Authorization: Bearer`;
+    }
+    if (!a.users) {
+      return 'The submission token is missing or wrong';
+    }
+    return `This project takes documents from ${users}${a.token ? ', or with its submission token' : ''}: log in${a.token ? ', or give the token' : ''}`;
+  }
+
+  /**
+   * How a page offers submitting to a project, for the user looking at it: needsToken (show the
+   * token field), login (the user should log in to submit), blocked (why they can't, if they
+   * can't), asUser (they will submit as themselves), label (a few words for a list)
+   */
+  submitOffer(p, user) {
+    const a = this.submitAccess(p);
+    const asUser = this.userMaySubmit(p, user);
+    const out = { needsToken: a.token && !asUser, login: !!a.users && !user, asUser, blocked: null, label: '' };
+    if (a.users && !a.token && !asUser) {
+      out.blocked = user ? 'You have not been approved to submit documents to this project' : 'Log in to submit documents to this project';
+    }
+    out.label = a.open || asUser ? '' : a.users && a.token ? '(log in, or a token)' : a.users ? '(log in)' : '(needs a token)';
+    return out;
   }
 
   /** The token from the Authorization header, without any "Bearer " prefix. */
@@ -1831,11 +2320,7 @@ class IpsModule {
   }
 
   async create(req, res) {
-    const p = req.project;
-    if (tokenConfigured(p.token) && !tokenMatches(p.token, this.suppliedToken(req))) {
-      res.set('WWW-Authenticate', 'Bearer');
-      return this.sendOutcome(res, 401, 'login', "This project requires its submission token in the Authorization header");
-    }
+    // who may submit was checked before the body was read (the submitter middleware)
     if (!req.is('application/fhir+json') && !req.is('application/json')) {
       return this.sendOutcome(res, 415, 'not-supported', 'Documents must be JSON (application/fhir+json)');
     }
@@ -1851,15 +2336,28 @@ class IpsModule {
       if (req.body.length > this.maxSize) {
         return this.sendOutcome(res, 413, 'too-costly', `Documents can't be bigger than ${this.maxSize} bytes`);
       }
+      const text = req.body.toString('utf8');
       try {
-        bundle = JSON.parse(req.body.toString('utf8'));
+        bundle = fhirJson.parse(text);
       } catch (e) {
         return this.sendOutcome(res, 400, 'structure', 'The body is not valid JSON: ' + e.message);
+      }
+      // a property more than once in an object: parsing kept only the last, so what was sent
+      // would be lost before the document is stored and checked
+      const duplicates = duplicatesOutcome(text, { acceptLanguage: req.get('Accept-Language'), resourceType: bundle?.resourceType });
+      if (duplicates) {
+        return this.sendJson(res, 400, duplicates);
       }
     } else if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
       bundle = req.body;
       if (Buffer.byteLength(JSON.stringify(bundle), 'utf8') > this.maxSize) {
         return this.sendOutcome(res, 413, 'too-costly', `Documents can't be bigger than ${this.maxSize} bytes`);
+      }
+      // (parsed in front of the module: its text, if that was kept, can still be checked)
+      const duplicates = Buffer.isBuffer(req.rawBody)
+        ? duplicatesOutcome(req.rawBody.toString('utf8'), { acceptLanguage: req.get('Accept-Language'), resourceType: bundle.resourceType }) : null;
+      if (duplicates) {
+        return this.sendJson(res, 400, duplicates);
       }
     } else {
       return this.sendOutcome(res, 400, 'structure', 'No document was found in the body');
@@ -1887,7 +2385,8 @@ class IpsModule {
   sendSubmit(req, res, options = {}, status = 200) {
     res.status(status);
     this.sendHtml(res, `${req.project.name}: Submit a Document`,
-      render.renderSubmit(req.project, this.ctx(req, res), { needsToken: tokenConfigured(req.project.token), aiEnabled: this.store.projectAi(req.project).enabled === true, ...options }), Date.now(), req);
+      render.renderSubmit(req.project, this.ctx(req, res), { ...this.submitOffer(req.project, auth.currentUser(req)), loginUrl: auth.loginUrl(req, `${req.baseUrl}/${req.project.code}/submit`),
+        aiEnabled: this.store.projectAi(req.project).enabled === true, ...options }), Date.now(), req);
   }
 
   // ---- reports ----
@@ -2001,7 +2500,7 @@ class IpsModule {
       return res.json(list.map(np => ({ jurisdiction: np.jurisdiction, packageId: np.packageId, version: np.version, url: np.url,
         ...(np.snomedEdition ? { snomedEdition: np.snomedEdition } : {}) })));
     }
-    this.sendHtml(res, 'National Profiles', render.renderNationalProfiles(list, this.ctx(req, res), message), Date.now(), req);
+    this.sendHtml(res, 'Jurisdictional Profiles', render.renderNationalProfiles(list, this.ctx(req, res), message), Date.now(), req);
   }
 
   /** Add (id null) or change a national profile, from the form: jurisdiction, packageId, version, url, snomedEdition (optional). */
@@ -2053,13 +2552,13 @@ class IpsModule {
       const base = this.baseUrl(req);
       const entry = list.map(p => this.store.profile(p.id)).filter(Boolean).map(sd => ({ fullUrl: `${base}/StructureDefinition/${sd.id}`, resource: sd, search: { mode: 'match' } }));
       res.type('application/fhir+json');
-      return res.send(JSON.stringify({ resourceType: 'Bundle', type: 'searchset', total: entry.length, entry }));
+      return res.send(fhirJson.stringify({ resourceType: 'Bundle', type: 'searchset', total: entry.length, entry }));
     }
     this.sendHtml(res, 'Clinical Profiles', render.renderProfiles(list, this.ctx(req, res)), Date.now(), req);
   }
 
   /** A clinical profile: the page, the StructureDefinition, or the StructureDefinition as a download. */
-  profileRead(req, res) {
+  async profileRead(req, res) {
     const sd = req.profile;
     if (req.query.download !== undefined) {
       res.setHeader('Content-Disposition', `attachment; filename="${sd.name || 'profile'}.json"`);
@@ -2070,11 +2569,21 @@ class IpsModule {
       res.type('application/fhir+json');
       return res.send(JSON.stringify(sd));
     }
-    const ctx = { ...this.ctx(req, res), valueSetTitle: (url) => this.valueSetTitle(url), profileTitle: (url) => this.profileTitle(url) };
+    // the rules say system and code; the page shows the code's display after it, when the
+    // terminology server has one (asked in parallel, cached; a slow server doesn't hold the page)
+    let displays = new Map();
+    try {
+      displays = await withTimeout(lookupDisplays(this, render.profileCodings(profiles.constraintsOf(sd))), PROFILE_LOOKUP_TIMEOUT_MS, 'the terminology server took too long');
+    } catch (e) {
+      this.log.warn(`IPS module: no displays for clinical profile ${sd.id}: ${e.message}`);
+    }
+    const codeDisplay = (system, code, version) => displays.get(version ? `${system}|${version}|${code}` : `${system}|${code}`) || null;
+    const ctx = { ...this.ctx(req, res), valueSetTitle: (url) => this.valueSetTitle(url), profileTitle: (url) => this.profileTitle(url), codeDisplay };
     // the administrator edits the rows in place, a row at a time
     const editor = ctx.user?.isAdmin ? {
-      constraints: this.editorConstraints(sd),
-      sections: profiles.IPS_SECTIONS, systems: profiles.SYSTEMS, resourceTypes: profiles.RESOURCE_TYPES, sectionSystem: editorSchema.LOINC, canLookup: !!this.tx
+      constraints: this.editorConstraints(sd), guides: profiles.guidesOf(sd),
+      sections: profiles.IPS_SECTIONS, systems: profiles.SYSTEMS, resourceTypes: profiles.RESOURCE_TYPES, sectionSystem: editorSchema.LOINC, canLookup: !!this.tx,
+      questionTypes: profiles.QUESTION_TYPES, guideResources: profiles.GUIDE_RESOURCES
     } : null;
     this.sendHtml(res, `Clinical Profile: ${sd.title}`, render.renderProfile(sd, ctx, editor), Date.now(), req);
   }
@@ -2103,23 +2612,15 @@ class IpsModule {
     return vs ? (vs.title || vs.name || null) : null;
   }
 
-  /** The editor, for a new profile or an existing one. */
+  /** A profile's constraints, with the shapes the profile page's editor shows them in. */
   editorConstraints(sd) {
     return profiles.constraintsOf(sd).map(c => ({ ...c, shape: profiles.parseShape(c.expression), rshape: profiles.parseResourceShape(c.expression) }));
   }
 
-  profileEditor(req, res, sd) {
-    const constraints = this.editorConstraints(sd);
-    this.sendHtml(res, sd ? `Edit Clinical Profile: ${sd.title}` : 'New Clinical Profile',
-      render.renderProfileEditor(sd, this.ctx(req, res), {
-        profile: { id: sd ? sd.id : null, title: sd ? sd.title : '', constraints },
-        sections: profiles.IPS_SECTIONS, systems: profiles.SYSTEMS, resourceTypes: profiles.RESOURCE_TYPES, sectionSystem: editorSchema.LOINC, canLookup: !!this.tx
-      }), Date.now(), req);
-  }
-
   /**
-   * Save a profile from the editor ({title, constraints}), or a new one from an uploaded
-   * StructureDefinition ({upload}). 200/201 with {id, url}, or 422 with {problems}.
+   * Save a profile ({title[, description], constraints[, guides]} - a new one can be just a title; without
+   * a description or guides, a profile keeps its own), or a new one from an uploaded StructureDefinition ({upload}).
+   * 200/201 with {id, url}, or 422 with {problems}.
    */
   profileSave(req, res, previous) {
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
@@ -2135,12 +2636,13 @@ class IpsModule {
       input = up.input;
     }
     const checked = profiles.checkInput(input, previous);
-    if (checked.problems.length) {
-      return res.status(422).json({ problems: checked.problems });
+    const guided = profiles.checkGuides(input.guides !== undefined ? input.guides : profiles.guidesOf(previous), previous);
+    if (checked.problems.length || guided.problems.length) {
+      return res.status(422).json({ problems: [...checked.problems, ...guided.problems] });
     }
     const id = previous ? previous.id.substring('profile-'.length) : profiles.newId();
     const url = previous ? previous.url : `${this.baseUrl(req)}/StructureDefinition/profile-${id}`;
-    const sd = profiles.build({ id, url, title: checked.title, constraints: checked.constraints });
+    const sd = profiles.build({ id, url, title: checked.title, description: checked.description, constraints: checked.constraints, guides: guided.guides });
     this.store.saveProfile(id, sd);
     this.log.info(`IPS module: clinical profile ${sd.id} (${sd.title}) ${previous ? 'saved' : (body.upload !== undefined ? 'uploaded' : 'created')}, ${checked.constraints.length} constraints`);
     res.status(previous ? 200 : 201).json({ id: sd.id, url: `${req.baseUrl}/StructureDefinition/${sd.id}` });
@@ -2189,26 +2691,133 @@ class IpsModule {
   }
 
   saveConstraints(previous, constraints) {
+    this.saveProfileParts(previous, { constraints });
+  }
+
+  /** Save a profile with some of its parts changed: title, description, constraints, guides (each as it was when not given). */
+  saveProfileParts(previous, parts) {
     const id = previous.id.substring('profile-'.length);
-    this.store.saveProfile(id, profiles.build({ id, url: previous.url, title: previous.title, constraints }));
+    this.store.saveProfile(id, profiles.build({
+      id, url: previous.url,
+      title: parts.title !== undefined ? parts.title : previous.title,
+      description: parts.description !== undefined ? parts.description : profiles.descriptionOf(previous),
+      constraints: parts.constraints !== undefined ? parts.constraints : profiles.constraintsOf(previous),
+      guides: parts.guides !== undefined ? parts.guides : profiles.guidesOf(previous)
+    }));
+  }
+
+  /** A new title for a profile (its name follows it), back to the profile's page. */
+  profileRename(req, res) {
+    const previous = req.profile;
+    const checked = profiles.checkInput({ title: req.body?.title, constraints: [] }, null);
+    if (checked.problems.length) {
+      return htmlServer.sendErrorResponse(res, TEMPLATE, new Error(checked.problems.join('; ')), 400);
+    }
+    this.saveProfileParts(previous, { title: checked.title });
+    this.log.info(`IPS module: clinical profile ${previous.id} renamed '${checked.title}'`);
+    res.redirect(`${req.baseUrl}/StructureDefinition/${previous.id}`);
+  }
+
+  /**
+   * A new description for a profile (markdown - pure markdown, HTML is refused; empty removes it),
+   * back to the profile's page.
+   */
+  profileDescribe(req, res) {
+    const previous = req.profile;
+    const checked = profiles.checkDescription(typeof req.body?.description === 'string' ? req.body.description : '');
+    if (checked.problems.length) {
+      return htmlServer.sendErrorResponse(res, TEMPLATE, new Error(checked.problems.join('; ')), 400);
+    }
+    this.saveProfileParts(previous, { description: checked.description });
+    this.log.info(`IPS module: clinical profile ${previous.id} description ${checked.description ? 'saved' : 'removed'}`);
+    res.redirect(`${req.baseUrl}/StructureDefinition/${previous.id}`);
+  }
+
+  /** The guide a request names (:n, its place in the profile's guided input), or -1. */
+  guideIndex(req, guides) {
+    const n = /^\d{1,4}$/.test(req.params.n || '') ? parseInt(req.params.n, 10) : -1;
+    return n >= 0 && n < guides.length ? n : -1;
+  }
+
+  /**
+   * Add an input guide to a profile ({guide}: section, questions, resource, code), or replace
+   * one (its questions keep their linkIds). 201/200 with {index}, 404 when there is no such
+   * guide, 422 with {problems}.
+   */
+  guideSave(req, res, n) {
+    const previous = req.profile;
+    const guides = profiles.guidesOf(previous);
+    const at = n === null ? guides.length : this.guideIndex(req, guides);
+    if (at < 0) {
+      return res.status(404).json({ problems: [`The profile has no input guide ${n}`] });
+    }
+    const guide = req.body?.guide;
+    // the guide by itself first, so what is wrong is said of it, not of a number in the list
+    const alone = profiles.checkGuides([guide], previous);
+    if (alone.problems.length) {
+      return res.status(422).json({ problems: alone.problems.map(p => p.replace(/^Input guide 1/, 'The guide')) });
+    }
+    guides.splice(at, n === null ? 0 : 1, guide);
+    const checked = profiles.checkGuides(guides, previous);
+    if (checked.problems.length) {
+      return res.status(422).json({ problems: checked.problems });
+    }
+    this.saveProfileParts(previous, { guides: checked.guides });
+    this.log.info(`IPS module: clinical profile ${previous.id}: input guide ${at + 1} ${n === null ? 'added' : 'saved'}`);
+    res.status(n === null ? 201 : 200).json({ index: at });
+  }
+
+  /** Delete an input guide (its questions go from the Questionnaire), back to the profile's page. */
+  guideDelete(req, res) {
+    const previous = req.profile;
+    const guides = profiles.guidesOf(previous);
+    const at = this.guideIndex(req, guides);
+    if (at < 0) {
+      return htmlServer.sendErrorResponse(res, TEMPLATE, new Error(`The profile has no input guide ${req.params.n}`), 404);
+    }
+    guides.splice(at, 1);
+    this.saveProfileParts(previous, { guides });
+    this.log.info(`IPS module: clinical profile ${previous.id}: input guide ${at + 1} deleted`);
+    res.redirect(`${req.baseUrl}/StructureDefinition/${previous.id}#guided-input`);
+  }
+
+  /** Move an input guide up or down (direction) past the next one in its section, back to the profile's page. */
+  guideMove(req, res) {
+    const previous = req.profile;
+    const guides = profiles.guidesOf(previous);
+    const at = this.guideIndex(req, guides);
+    if (at < 0) {
+      return htmlServer.sendErrorResponse(res, TEMPLATE, new Error(`The profile has no input guide ${req.params.n}`), 404);
+    }
+    const key = (g) => `${g.section?.system}|${g.section?.code}`;
+    const same = guides.map((g, i) => i).filter(i => key(guides[i]) === key(guides[at]));
+    const k = same.indexOf(at);
+    const other = req.body?.direction === 'up' ? same[k - 1] : same[k + 1];
+    if (other !== undefined) {
+      [guides[at], guides[other]] = [guides[other], guides[at]];
+      this.saveProfileParts(previous, { guides });
+    }
+    res.redirect(`${req.baseUrl}/StructureDefinition/${previous.id}#guided-input`);
   }
 
   // ---- the editor ----
 
-  /** The projects an editor without a project can submit to: code, name, and whether it needs a token. */
-  submitTargets() {
+  /** The projects an editor without a project can submit to: code, name, and how (submitOffer). */
+  submitTargets(user) {
     // the list leaves the token out; whether there is one comes from the project itself
-    return this.store.projects().map(p => ({ code: p.code, name: p.name, needsToken: tokenConfigured(this.store.projectByCode(p.code)?.token) }));
+    return this.store.projects().map(p => ({ code: p.code, name: p.name, ...this.submitOffer(this.store.projectByCode(p.code), user) }));
   }
 
   /** What every editor page passes to the document actions (doc-actions.js). */
-  actionsConfig(req, editor) {
+  actionsConfig(req, editor, res = null) {
     const base = req.baseUrl;
     const p = req.project;
     return {
       editor,
-      project: p ? { code: p.code, name: p.name, needsToken: tokenConfigured(p.token) } : null,
-      projects: p ? [] : this.submitTargets(),
+      project: p ? { code: p.code, name: p.name, ...this.submitOffer(p, auth.currentUser(req)) } : null,
+      projects: p ? [] : this.submitTargets(auth.currentUser(req)),
+      // a logged in user's posts carry the CSRF token (lusca checks it for them)
+      csrf: res.locals?._csrf || null,
       canShare: !!this.shl,
       shareDays: DEFAULT_EDITOR_SHARE_DAYS,
       urls: {
@@ -2224,8 +2833,11 @@ class IpsModule {
   /** The list of document creators, for a project or for none. */
   sendComposeChoice(req, res) {
     const p = req.project || null;
+    // and the general editor following each clinical profile
+    const followed = this.store.profiles().map(x => this.store.profile(x.id)).filter(Boolean)
+      .map(sd => ({ id: sd.id, title: sd.title, rules: profiles.constraintsOf(sd).length, guides: profiles.guidesOf(sd).length }));
     this.sendHtml(res, p ? `${p.name}: Compose a Document` : 'Compose a Document',
-      render.renderComposeChoice(p, this.ctx(req, res), { editors: EDITORS }), Date.now(), req);
+      render.renderComposeChoice(p, this.ctx(req, res), { editors: EDITORS, profiles: followed }), Date.now(), req);
   }
 
   /** The general IPS editor: empty, or holding a document of the project's (?from=). */
@@ -2241,12 +2853,22 @@ class IpsModule {
       model = composer.modelOf(row.bundle);
       from = row.id;
     }
+    // a clinical profile to follow (?profile=profile-{id}): its section rules narrow the choices, its guided input is shown
+    let guidance = null;
+    if (typeof req.query.profile === 'string' && req.query.profile) {
+      const m = /^(?:profile-)?([a-f0-9]{12})$/.exec(req.query.profile);
+      const sd = m ? this.store.profile(m[1]) : null;
+      if (!sd) {
+        return htmlServer.sendErrorResponse(res, TEMPLATE, new Error(`There is no clinical profile '${req.query.profile}'`), 404);
+      }
+      guidance = { ...profiles.editorGuidance(sd), url: `${req.baseUrl}/StructureDefinition/${sd.id}` };
+    }
     const title = from ? `Edit Document ${from}` : 'General IPS Editor';
     this.sendHtml(res, p ? `${p.name}: ${title}` : title,
       render.renderCompose(p, this.ctx(req, res), {
-        schema: editorSchema.forBrowser(), model, from,
+        schema: editorSchema.forBrowser(), model, from, guidance,
         aiEnabled: p ? this.store.projectAi(p).enabled === true : false, canLookup: !!(this.tx && this.valueSets),
-        actions: this.actionsConfig(req, 'general'),
+        actions: this.actionsConfig(req, 'general', res),
         testPatients: assets.testPatients(req.baseUrl)
       }), Date.now(), req);
   }
@@ -2257,7 +2879,7 @@ class IpsModule {
     this.sendHtml(res, p ? `${p.name}: Patient IPS Editor` : 'Patient IPS Editor',
       render.renderPatientEditor(p, this.ctx(req, res), {
         page: assets.text('patient-editor', 'page.html'),
-        actions: this.actionsConfig(req, 'patient'),
+        actions: this.actionsConfig(req, 'patient', res),
         aiEnabled: p ? this.store.projectAi(p).enabled === true : false
       }), Date.now(), req);
   }
@@ -2278,7 +2900,7 @@ class IpsModule {
     if (minimal.length > 0) {
       return minimal;
     }
-    const size = Buffer.byteLength(JSON.stringify(bundle), 'utf8');
+    const size = Buffer.byteLength(fhirJson.stringify(bundle), 'utf8');
     return size > this.maxSize ? [`The document is ${size} bytes; documents can't be bigger than ${this.maxSize} bytes`] : [];
   }
 
@@ -2295,7 +2917,7 @@ class IpsModule {
     if (!built.bundle) {
       return res.json({ bundle: null, problems: built.problems });
     }
-    res.json({ bundle: built.bundle, problems: [...built.problems, ...this.editorProblems(built.bundle)] });
+    res.type('json').send(fhirJson.stringify({ bundle: built.bundle, problems: [...built.problems, ...this.editorProblems(built.bundle)] }));
   }
 
   /** Whether a document is ready for the editors' actions: what's wrong with it ([] if nothing). */
@@ -2350,8 +2972,9 @@ class IpsModule {
       return res.status(404).json({ error: code ? `There is no project '${code}'` : 'Choose the project to submit the document to' });
     }
     const supplied = typeof req.body.token === 'string' ? req.body.token.trim() : '';
-    if (tokenConfigured(p.token) && !tokenMatches(p.token, supplied)) {
-      return res.status(401).json({ error: 'The submission token is missing or wrong' });
+    const problem = this.submissionProblem(req, p, supplied, auth.currentUser(req), 'web');
+    if (problem) {
+      return res.status(problem.status).json({ error: problem.message });
     }
     const bundle = this.bundleIn(req);
     const problems = bundle ? this.editorProblems(bundle) : ['There is no document'];
@@ -2496,8 +3119,9 @@ class IpsModule {
     const p = req.project;
     if (action === 'submit') {
       const supplied = typeof body.token === 'string' ? body.token.trim() : '';
-      if (tokenConfigured(p.token) && !tokenMatches(p.token, supplied)) {
-        return res.status(401).json({ error: 'The submission token is missing or wrong' });
+      const problem = this.submissionProblem(req, p, supplied, auth.currentUser(req), 'web');
+      if (problem) {
+        return res.status(problem.status).json({ error: problem.message });
       }
     }
     let built;
@@ -2514,7 +3138,7 @@ class IpsModule {
     if (problems.length > 0) {
       return res.status(400).json({ error: 'The document could not be built', problems });
     }
-    const text = JSON.stringify(built.bundle);
+    const text = fhirJson.stringify(built.bundle);
     if (Buffer.byteLength(text, 'utf8') > this.maxSize) {
       return res.status(413).json({ error: `Documents can't be bigger than ${this.maxSize} bytes` });
     }
@@ -2531,17 +3155,23 @@ class IpsModule {
     const p = req.project;
     const text = typeof req.body.bundle === 'string' ? req.body.bundle : '';
     const supplied = typeof req.body.token === 'string' ? req.body.token.trim() : '';
-    if (tokenConfigured(p.token) && !tokenMatches(p.token, supplied)) {
-      return this.sendSubmit(req, res, { error: 'The submission token is missing or wrong', bundle: text }, 401);
+    const problem = this.submissionProblem(req, p, supplied, auth.currentUser(req), 'web');
+    if (problem) {
+      return this.sendSubmit(req, res, { error: problem.message, bundle: text }, problem.status);
     }
     if (Buffer.byteLength(text, 'utf8') > this.maxSize) {
       return this.sendSubmit(req, res, { error: `Documents can't be bigger than ${this.maxSize} bytes` }, 413);
     }
     let bundle;
     try {
-      bundle = JSON.parse(text);
+      bundle = fhirJson.parse(text);
     } catch (e) {
       return this.sendSubmit(req, res, { error: 'The document is not valid JSON: ' + e.message, bundle: text }, 400);
+    }
+    const duplicates = duplicatesOutcome(text, { acceptLanguage: req.get('Accept-Language'), resourceType: bundle?.resourceType });
+    if (duplicates) {
+      const where = duplicates.issue.map(i => `${i.details.text} (${i.expression[0]}, line ${i.extension[0].valueInteger})`);
+      return this.sendSubmit(req, res, { error: where.join('. '), bundle: text }, 400);
     }
     const problems = validateDocument(bundle);
     if (problems.length > 0) {
@@ -2563,6 +3193,7 @@ class IpsModule {
         return htmlServer.sendErrorResponse(res, TEMPLATE, new Error(`No document with id '${req.params.id}'`), 404);
       }
       const { view, narrative, source } = render.viewOf(req.query);
+      row.comment = this.store.patientComment(row.id);
       row.results = {};
       for (const step of this.steps) {
         row.results[step.name] = this.store.readResult(row.id, step.name);
@@ -2574,18 +3205,45 @@ class IpsModule {
         np: typeof req.query.np === 'string' ? req.query.np : undefined,
         problemsOnly: req.query.problems === '1',
         narrative,
-        source
+        source,
+        saved: req.query.saved === '1',
+        signing: view === 'source' ? this.signingState(req) : null
       };
       return this.sendHtml(res, documentPageTitle(row), render.renderDocument(req.project, row, view, ctx), start, req);
     }
     if (!row) {
       return this.sendOutcome(res, 404, 'not-found', `No Bundle with id '${req.params.id}'`);
     }
+    // ?source=modified: the analysed copy (what the processing ended up with), as the source view shows it
+    const modified = req.query.source === 'modified';
+    if (modified && !row.analysed) {
+      return this.sendOutcome(res, 404, 'not-found', `Document ${row.id} has no modified copy: it has not been processed yet`);
+    }
     res.set('Last-Modified', new Date(row.received).toUTCString());
     if (req.query.download === '1') {
-      res.set('Content-Disposition', `attachment; filename="ips-${req.project.code}-${row.id}.json"`);
+      res.set('Content-Disposition', `attachment; filename="ips-${req.project.code}-${row.id}${modified ? '-modified' : ''}.json"`);
     }
-    return this.sendJson(res, 200, row.bundle);
+    return this.sendJson(res, 200, modified ? row.analysed : row.bundle);
+  }
+
+  /** The patient's comment on a document (the Patient Comments tab): replaced, or removed when empty. */
+  savePatientComment(req, res) {
+    const id = docId(req.params.id);
+    if (!this.store.read(id, req.project.id)) {
+      return htmlServer.sendErrorResponse(res, TEMPLATE, new Error(`No document with id '${req.params.id}'`), 404);
+    }
+    const text = typeof req.body?.comment === 'string' ? req.body.comment.replace(/\r\n/g, '\n') : '';
+    if (text.length > render.PATIENT_COMMENT_MAX) {
+      return htmlServer.sendErrorResponse(res, TEMPLATE, new Error(`The comment is too long: it can hold at most ${render.PATIENT_COMMENT_MAX} characters`), 400);
+    }
+    // pure markdown only: no HTML at all
+    const html = patientComments.markdownHtmlParts(text);
+    if (html.length > 0) {
+      return htmlServer.sendErrorResponse(res, TEMPLATE, new Error(`The comment has HTML in it (${html[0].length > 60 ? html[0].slice(0, 60) + '...' : html[0]}): only pure markdown is allowed`), 400);
+    }
+    this.store.savePatientComment(id, text, req.user.name || req.user.login);
+    this.log.info(`IPS module: patient comment on document ${id} in '${req.project.code}' ${text.trim() ? 'saved' : 'removed'} by ${req.user.login}`);
+    res.redirect(`${req.baseUrl}/${encodeURIComponent(req.project.code)}/Bundle/${id}?view=comments&saved=1`);
   }
 
   // ---- patients ----
@@ -2799,7 +3457,7 @@ class IpsModule {
       link: links,
       entry: results.rows.map(row => ({
         fullUrl: `${base}/Bundle/${row.id}`,
-        resource: JSON.parse(row.json),
+        resource: fhirJson.parse(row.json),
         search: { mode: 'match' }
       }))
     };
@@ -2831,9 +3489,7 @@ class IpsModule {
       format: ['json'],
       rest: [{
         mode: 'server',
-        documentation: tokenConfigured(p.token)
-          ? 'Submitting a document requires the project\'s token in the Authorization header (Bearer)'
-          : 'Anyone may submit a document',
+        documentation: this.submitAccess(p).open ? 'Anyone may submit a document' : this.submitNeeds(p, 'api'),
         resource: [{
           type: 'Bundle',
           profile: 'http://hl7.org/fhir/uv/ips/StructureDefinition/Bundle-uv-ips',
@@ -2843,7 +3499,8 @@ class IpsModule {
           versioning: 'no-version',
           readHistory: false,
           updateCreate: false,
-          searchParam: capabilitySearchParams()
+          searchParam: capabilitySearchParams(),
+          operation: [{ name: 'document', definition: DOCUMENT_OPERATION_DEFINITION }]
         }, {
           type: 'Patient',
           documentation: 'The patients of the documents received: each document\'s Patient is matched to one seen before ' +

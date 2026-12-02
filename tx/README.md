@@ -65,7 +65,11 @@ Add the `tx` section to your `config.json`:
 | `enabled`                       | boolean | Yes      | Whether the module is enabled                                                                           |
 | `cacheTimeout`                  | integer | No       | How many minutes to keep client side caches (for cache-id parameter). Default: 30                       |
 | `cacheMaxConcepts`              | integer | No       | Concepts one client side cache (cache-id) may hold. Default: 250000, about 10x the largest IG Publisher session measured on build.fhir.org (24,048). A request that would take a cache over it is not performed: the server drops the cache and answers 404, an OperationOutcome with one issue coded `tx-issue-type#cache-id-unknown` (message id `CACHE_ID_DISCARDED_TOO_BIG`, saying the cache grew too large), as for any cache that is gone. The client starts a new cache and sends the request again; later requests with the old id get the same 404 `cache-id-unknown`, saying why it was dropped (`CACHE_ID_DISCARDED`). A request whose own resources hold more than this, so that no cache could take them, is refused instead (422 too-costly) and the cache is kept, as is a new cache too big to start. 0 = no limit |
+| `cacheMaxConceptsLoggedIn`      | integer | No       | Concepts one client side cache may hold when the request that adds to it (or starts it) comes from someone logged in: an API token, any account ([library/security/auth](../library/security/auth/README.md#login-for-expensive-operations)). Default: `cacheMaxConcepts`; never less. The limit is the request's: a cache that grew past `cacheMaxConcepts` with a login is dropped by a request without one that adds to it. A client not logged in that meets `cacheMaxConcepts` is told, in the same issue, that it could have this many with a token. 0 = no limit |
 | `cacheMaxTotalConcepts`         | integer | No       | Concepts all the client side caches of an endpoint may hold between them (about 250 bytes of heap each). Default: 1000000, 4 full caches, about 40x the largest session measured (24,048). The least recently used caches are dropped to stay under it; a request with a dropped cache-id gets a 404 `cache-id-unknown`, saying it was dropped to make room. 0 = no limit |
+| `cacheResendMaxConcepts`        | integer | No       | Concepts a resource a client side cache holds may have for the client to send it again for that cache, as a `tx-resource` (the same type, url and version). Default: 20000. A request that sends again one with more is refused, 422 too-costly (message id `CACHE_RESOURCE_RESENT`), and the cache is kept: a client that keeps track of what it has sent (fhir-core does) has no need to, and one that doesn't was sending the same 12-40 MB with request after request. Only `tx-resource` is checked, unless `cacheResendPrimary` is set. 0 = no limit |
+| `cacheResendPrimary`            | boolean | No       | Whether `cacheResendMaxConcepts` applies to the operation's own `valueSet` or `codeSystem` too (the cache keeps those, as well as the `tx-resource`s). Default: false: fhir-core before 7.0.9 sends the value set of an `$expand` again every time; from 7.0.9 it sends it by url once the cache has it, as it always has for `$validate-code` |
+| `uncachedMaxBodyMB`             | number  | No       | The biggest body (in MB) a POST or PUT with no client side cache may send: one without an `X-Cache-Id` header (fhir-core has sent it since 6.9.11; older versions, which name their cache in the body, count as having none). Default: 10. A bigger one is refused, 413 too-costly (message id `UPLOAD_NEEDS_CACHE`), by its `Content-Length` before any of it is read (one sent without a length is measured once read, before it is parsed). `$cache-control`, which starts a cache, isn't limited. A client with a cache sends each resource once; one without was sending the same 12 MB value set every two seconds. 0 = no limit |
 | `usageTrackerMaxCodes`          | integer | No       | Distinct codes the usage tracker (`usage-count` expansion property) keeps, when it is on (it is off for now: nothing uses the counts yet, and `usage-count` is 0). Default: 1000000, 2x the about 500,000 codes the value sets of a full library list. Codes beyond it aren't counted (no error); codes already tracked still are. 0 = no limit |
 | `usageTrackerMaxCodeLength`     | integer | No       | Longest code, in characters, the usage tracker keeps. Default: 100, 2.5x the longest code those value sets list (40). Longer codes aren't counted (no error). 0 = no limit |
 | `filterMemoMaxConcepts`         | integer | No       | Concepts the filter results remembered on package value sets may hold between them (one result for each filter, for each code system version, and language for a SNOMED CT display regex, it was resolved against: the ECL, or the concepts a full scan found). The least recently used are dropped to stay under it; one bigger than it isn't kept. About 8 bytes a concept. Default: 10000000 (about 80 MB). 0 = no limit. On the value sets a client cache holds, the results count as concepts the cache holds (`cacheMaxConcepts`, `cacheMaxTotalConcepts`), and go with it |
@@ -73,8 +77,9 @@ Add the `tx` section to your `config.json`:
 | `expansionCacheSize`            | integer | No       | Maximum number of expanded ValueSets to cache. Default: 1000                                            |
 | `expansionCacheMemoryThreshold` | integer | No       | Heap memory usage in MB that triggers evicting oldest half of expansion cache. 0 = disabled. Default: 0 |
 | `expansionCacheMaxCodes`        | integer | No       | Most codes the expansion caches of all the endpoints hold between them; the least recently used expansions are dropped to stay under it. Default: a quarter of the heap limit at 1 KB a code (about 1 million codes with a 4 GB heap) |
-| `adminPassword`                 | string  | No       | The password for emptying the caches on the caches page (`/{path}/caches`). Not set: the page lists the caches, and can't empty them |
-| `xmlCacheMB`                    | integer | No       | Most XML and JSON, in MB, kept per process for large resources (a CodeSystem's concepts, an expansion's contains), so a resource asked for again isn't serialised again. An array is kept when it took at least 50 ms to serialise, the second time it does; the least recently used are dropped to stay under this, and all of it while the memory guard is refusing requests. The budget counts characters: XML with text outside Latin-1 (Chinese or Arabic displays, say) takes two bytes a character, so in the worst case the cache uses twice this. 0: none. Default: 256 |
+| (`adminPassword`)               |         |          | No longer used: the server's administrators, logged in ([library/security/auth](../library/security/auth/README.md)), empty the caches on the caches page (`/{path}/caches`) |
+| `xmlCacheMB`                    | integer | No       | Most XML and JSON, in MB, kept per process for large resources (a CodeSystem's concepts, an expansion's contains), so a resource asked for again isn't serialised again. An array is kept when it took at least 50 ms to serialise, the second time it does; the least recently used are dropped to stay under this, and all of it while the memory guard is refusing requests. XML is kept encoded (UTF-8), as it is sent, so the budget counts its bytes; JSON is kept as text, and the budget counts its characters (two bytes each, when the text is outside Latin-1). 0: none. Default: 256 |
+| `xmlConverter`                  | string  | No       | How XML is written and read. `model`: the converter the rest module uses (library/fhir/fhir-xml.js), driven by the core package's StructureDefinitions (hl7.fhir.r4.core for R3 and R4, hl7.fhir.r5.core for R5; fetched through the package cache, and the model derived from it is kept in the terminology cache). It streams large resources and uses the same fragment cache (`xmlCacheMB`). `legacy`: the classes in tx/xml, as before. `compare`: writes and reads with the classes, and also with the converter after the response is sent, logging a warning naming each difference - for trying the converter on real traffic. If the model can't be loaded, that endpoint uses the classes. Default: model |
 | `loincConnections`              | integer | No       | How many connections to the LOINC database the requests share. A connection runs one query at a time, so there are several; a connection is given one query at a time, and the others wait for the first that is free. 0: each request opens a connection of its own and closes it at the end, as it used to (if the shared ones can't be opened, that is what happens too). In a cluster, each process has its own. Default: 4 |
 | `librarySource`                 | string  | Yes      | Path to the YAML file that defines the terminology sources to load                                      |
 | `publishLibrarySource`          | boolean | No       | Publish that YAML file at `/{path}/library`. Default: false                                             |
@@ -82,12 +87,13 @@ Add the `tx` section to your `config.json`:
 | `internalLimit`                 | integer | No       | Most codes in the expansion of a value set that an `$expand` imports (`compose.include.valueSet`). Default: 100000. Over it, the `$expand` fails with 422 too-costly. Also the most the `x-too-costly-threshold` header can ask for. Other internal expansions (in `$validate-code`, for one) use 10000 and don't read the setting |
 | `externalLimit`                 | integer | No       | Most codes an `$expand` returns. Default: 10000 (or `internalLimit`, if that is less). Over it, an expansion asked for without `count` fails with 422 too-costly (`VALUESET_TOO_COSTLY`, "... has too many codes to produce (>10000)"); a `count` bigger than it is cut down to it. A request can change it with the `x-too-costly-threshold` header (see below): the tx-ecosystem tests that depend on a limit set it |
 | `walkLimit`                     | integer | No       | How far a paged `$expand` (`count` and `offset`) may walk to reach its page: the most `offset + count`. Default: 10 x `internalLimit` (1000000). Only the page is built - the codes before it are passed keeping just their keys - so a page can lie well past `externalLimit`, which still caps `count`. Over it, the `$expand` fails with 422 too-costly (`VALUESET_TOO_COSTLY_PAGE`, "... can't be paged to offset ... with count ...: the server walks at most 1000000 codes to reach a page"); a value set that ends before the offset is an empty page, not a refusal. The walk is also bounded by `operationTimeLimit`. Any page, the first too, builds only its own codes; the codes after it are counted by key for the total, which is reported only when the whole expansion is within `externalLimit`, as for an unpaged one. Not for a request with a text filter: there, `offset + count` must still be within `externalLimit` |
-| `errorsForInvalidCodes`         | boolean | No       | What `$expand` does with a code that an include lists (`compose.include.concept`) that isn't in its code system. `false` (the default): the code is left out of the expansion, and the expansion says so - an `expansion-issue` extension referring to a contained OperationOutcome with a warning (`VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE`) for each such code. `true`: the value set can't be expanded - 422, `VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE_ERROR`. The same goes for an include filter that selects by concept (`is-a`, `descendent-of`, `child-of`, `descendent-leaf`, `generalizes`, `=` on `concept` or `code`) on a code that isn't there: the include adds no codes, with a warning (`VALUESET_EXPANSION_FILTER_UNKNOWN_CODE`), or the expansion fails (`..._ERROR`). A code missing from a fragment or example code system is only ever a warning. Applies to value sets an `$expand` imports too; the internal expansions of other operations (`$validate-code`) are not affected |
+| `errorsForInvalidCodes`         | boolean | No       | What `$expand` does with a code that an include lists (`compose.include.concept`) that isn't in its code system. `false` (the default): the code is left out of the expansion, and the expansion says so - an `expansion-issue` extension referring to a contained OperationOutcome with a warning (`VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE`) for each such code. `true`: the value set can't be expanded - 422, `VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE_ERROR`. The same goes for an include filter that selects by concept (`is-a`, `descendent-of`, `child-of`, `descendent-leaf`, `generalizes`, `=` on `concept` or `code`, and `in` when any code of its list isn't there) on a code that isn't there: the include adds no codes, with a warning (`VALUESET_EXPANSION_FILTER_UNKNOWN_CODE`), or the expansion fails (`..._ERROR`). A code missing from a fragment or example code system is only ever a warning. Applies to value sets an `$expand` imports too; the internal expansions of other operations (`$validate-code`) are not affected |
+| `conceptMapValueSetMatching`    | boolean | No       | ConceptMap elements that name a value set rather than a code (`group.element.valueSet`; in a reverse `$translate`, `group.element.target.valueSet`). `true`: a code is checked against the value set, and the element applies when the code is in it. `false` (the default): such elements are not used to find a match - it is a membership check for every such element, on every translation. Applies to `$translate` and to the ConceptMap check on a CodeableConcept in `$validate-code`. The value sets a map translates to (`target.valueSet`, `unmapped.valueSet`, and in reverse `element.valueSet`) are always expanded. On in the test configurations |
 | `operationTimeLimit`            | integer | No       | Seconds of compute one operation may use (sub-operations share it). Default: 20. Time spent waiting - for the event loop, or in a queue before the operation starts - doesn't count. Over it, the operation fails with 422 too-costly ("Operation exceeded time limit of 20 seconds at ..."). The default sits under common client timeouts (okhttp gives up after 10-30 s): with a limit at or over the client's, the client hangs up first and never sees the OperationOutcome |
 | `slowRequestSeconds`            | number  | No       | A request that takes at least this long (seconds) gets a second log line, a warning, saying what it asked: the method and url, the `Accept-Language`, and the body's parameters (a Coding as `system\|version#code 'display'`, a resource as its type, url and size, and a value set its include and exclude filters, an ECL constraint say), up to 4000 characters - enough to repeat it. Default: 30. 0: no such line |
 | `ecosystem`                     | object  | No       | Answering for code systems that aren't held here by asking other servers in the terminology ecosystem - see [Ecosystem Resolution](#ecosystem-resolution) below. Default: not used |
 | `endpoints`                     | array   | Yes      | List of endpoint configurations (at least one required)                                                 |
-| `vsacCfg`                       | object  | No       | Settings for the VSAC value set provider; required if the library loads VSAC (see below)              |
+| `vsacCfg`                       | object  | No       | Settings for the VSAC value set provider; required if the library loads VSAC, unless `enabled` is false (see below) |
 
 ### Ecosystem Resolution
 
@@ -120,6 +126,7 @@ ecosystem registry which server has it, and ask that server (`cs/cs-virtual.js`)
 | `excludedPatterns` | array | Code systems never looked for in the ecosystem, as the registry writes them: `*` matches anything, and a pattern is matched against the url, and the url\|version. These aren't even asked about, so they cost nothing: a server that knows the registry will name itself (or a server in `excludedServers`) for them should list them |
 | `apiKeys` | object | Server code (as in the registry) -> API key, sent as `Api-Key`. As for the registry module |
 | `oauth` | object | Server code -> `{ tokenEndpoint, clientId, clientSecret, scope }`: an OAuth2 client_credentials grant, the token sent as `Authorization: Bearer`. As for the registry module |
+| `timeout` | number | How long, in seconds, a request to the registry or another server may take, all of it (above 0, at most 300). Default: 30. A server registered as `http://` gets at most 10 s of it to answer on `https://` first. A server that doesn't answer its TerminologyCapabilities at all isn't asked anything else (until it's tried again, in five minutes): so a server that's down costs one timeout, once, and the operations that needed it say so (an issue `ECOSYSTEM_SERVER_UNAVAILABLE` next to the code system not being found), rather than only that the code system or version isn't known |
 | `allowPrivateAddresses` | boolean | Lets requests go to private, loopback and other non-public addresses. Default: false - the registry, the servers it names, and the OAuth token endpoints must all be at public addresses, because the addresses come from the registry, which may not be the public one (as for the registry module's setting of the same name). For a local registry or test servers |
 
 A server is used if it's open, or if there are credentials for it. The server must also say, in its
@@ -136,6 +143,12 @@ other servers' answers to `$lookup` and `$validate-code` are kept for an hour to
 10,000), so the same question is only asked once. Requests that had to ask another server are
 counted, and graphed, separately on the home page (External requests).
 
+When the registry finds no server for a code system, it may also say that no server hosts any
+code system on that host at all (`unknown-host`, see 'Unknown Hosts' in the tx ecosystem IG). That
+is kept for an hour, for the FHIR version asked about, and the registry isn't asked about any other
+code system on the host (at that FHIR version) in that time. It's only ever for the exact host:
+not the hosts under it.
+
 Only a code system that is a URI (`http://...`, `urn:oid:...`) is looked for: `1`, `LOINC` or a
 url with a version glued on aren't sent to the registry. A server registered as `http://` is asked
 over `https://` first, and over `http://` only if it doesn't answer on `https://` at all (no
@@ -151,11 +164,12 @@ they are asked for; only the recently used ones are kept parsed in memory.
 
 | Option                 | Type    | Required | Description                                                                                       |
 |------------------------|---------|----------|---------------------------------------------------------------------------------------------------|
-| `apiKey`               | string  | Yes      | UMLS API key for VSAC                                                                             |
+| `enabled`              | boolean | No       | false: VSAC isn't loaded, even though the library names it (a library shared with servers that do load it), and nothing else here is needed. Default: true |
+| `apiKey`               | string  | Yes, unless `enabled` is false | UMLS API key for VSAC                                                        |
 | `baseUrl`              | string  | No       | VSAC FHIR server. Default: `https://cts.nlm.nih.gov/fhir`                                         |
 | `refreshIntervalHours` | number  | No       | Hours between syncs. A failed sync is retried after 1, 5, then every 30 minutes. Default: 24      |
 | `timeoutMs`            | integer | No       | Timeout for requests to VSAC, in milliseconds. Default: 120000                                    |
-| `resyncPassword`       | string  | No       | If set, the /info page offers a form (gated by this password) to resync one value set now        |
+| `resync`               | boolean | No       | Unless false, the /info page offers the server's administrators (logged in) a form to resync one value set now. (`resyncPassword` is no longer used) |
 | `valueSetCacheMB`      | number  | No       | Size of the recently used value sets kept parsed, measured by their stored JSON; 0 keeps none. Default: 64 |
 
 `valueSetCacheMB` is measured in stored JSON, not memory: parsed value sets take several
@@ -166,7 +180,7 @@ cluster mode every worker keeps its own.
 
 The `x-too-costly-threshold` request header sets the `externalLimit` for that request, for any client. It is there so test cases can ask for a lower limit: it can't be more than the `internalLimit` (a bigger value is cut down to it), and a value that isn't a positive whole number is ignored, so there is always a limit.
 
-The largest request body the server accepts is a server setting, `server.maxBodyMB` (see the main README); a tx endpoint answers a bigger one with a 413 OperationOutcome (too-costly).
+The largest request body the server accepts is a server setting, `server.maxBodyMB` (see the main README); a tx endpoint answers a bigger one with a 413 OperationOutcome (too-costly). A request with no client side cache may send less: `uncachedMaxBodyMB` (10 MB).
 
 ### Endpoint Configuration
 
@@ -196,7 +210,7 @@ These are constants in the code, not settings; they are listed so their effects 
 | XML element depth | 1000 | a deeper XML body is an error |
 | LOINC SQLite `cache_size` | 10000 pages (about 40 MB) | page cache, per database connection |
 | LOINC SQLite `mmap_size` | 256 MB | memory-mapped reads, per database connection; file-backed pages, shared between connections |
-| Forced GC back-off | 60 s at most | while the memory guard is refusing requests, the wait between forced GCs doubles up to this (server wide, `library/memory-guard.js`) |
+| Forced GC back-off | 60 s at most | while the memory guard is refusing requests, the wait between forced GCs doubles up to this (server wide, `library/monitor/memory-guard.js`) |
 
 ## Supported Operations
 
@@ -259,10 +273,17 @@ with how many entries each holds, more about what it holds, and its limit, and t
 * **Client caches**: the `$cache-control` cache-ids (a shared cache, `sharedCache`, is listed, but not
   emptied: it is on disk, and the other processes' too)
 
-With `adminPassword` set, the page can empty all but the client caches, or all of them, client caches
+For the server's administrators, logged in, the page can empty all but the client caches, or all of them, client caches
 too - back to what the server held when it had started. Everything is built again as it is needed;
 emptying the client caches makes every client start its cache again (they are told the cache-id is
 unknown). A full garbage collection and `malloc_trim` follow, and the page shows RSS before and after.
+
+Some caches list what they hold: their names link to a page of their entries
+(`/{path}/caches?show=<id>`; the most recently used 5,000, in each process), for the server's
+administrators only, since they hold what clients asked for. So far: what the ecosystem registry and
+servers said (`ecosystem`: which servers have a code system and version, their capabilities, the
+searches made of them, their answers to `$lookup` and `$validate-code`, whether they answer on
+https, and the hosts the registry knows nothing on), and the parsed language tags (`language-tags`).
 
 Under the cluster launcher the page is server wide: it shows every process (a column for each, and
 the total, then each process in full), and empties the caches of every process (see
@@ -372,7 +393,7 @@ The spec is in three parts, merged when it's served ([openapi.js](openapi.js)):
   displayLanguage, ...) are listed once, in the overview. The read and search paths are made
   there too, from the search worker's parameters
 * [openapi-schemas.json](openapi-schemas.json) - the FHIR R5 schemas, generated from the
-  StructureDefinitions by `library/fhir-openapi-schema.js`, as configured in
+  StructureDefinitions by `library/fhir/fhir-openapi-schema.js`, as configured in
   [openapi-schemas.config.js](openapi-schemas.config.js)
 
 The schemas are documentation: they describe what the server handles and returns, but the
@@ -612,6 +633,20 @@ How the cache files are loaded is a deployment choice, so it is set in `config.j
 tx module's `snomed` block), not here - see [Loading SNOMED CT](#loading-snomed-ct).
 
 
+#### `snomed-v2`, `loinc-v2`, `rxnorm-v2` - SNOMED CT, LOINC and RxNorm from sqlite-v2 files
+
+Serve one release of SNOMED CT, LOINC or RxNorm from a sqlite-v2 terminology file instead of the
+`snomed`, `loinc` or `rxnorm` file of the same release; each line is chosen on its own, and `!`
+works as on the other types. The format, the importers that build the files (from the release, or
+from the `.cache` / `.db` a server already has) and the known differences from the built-in
+providers are in [sqlite-v2/README.md](sqlite-v2/README.md).
+
+```yaml
+- loinc-v2!:loinc-2.83.db
+- snomed-v2!:sct-intl-20260701.db
+- rxnorm-v2:rxnorm-03022026.db
+```
+
 #### `cpt` - CPT (Current Procedural Terminology)
 
 Loads CPT codes from a SQLite database file.
@@ -693,6 +728,41 @@ Use `url/cs` to load only CodeSystem resources from the package (same as `npm/cs
 ```
 
 The URL must point to a `.tgz` file in standard FHIR NPM package format. Downloaded packages are cached locally by URL.
+
+### A rest module endpoint's terminology
+
+Not a library source: a tx endpoint publishes the CodeSystems, ValueSets and ConceptMaps stored
+in each rest module endpoint whose terminology server it is - whose `txServer`, in its
+`initialSettings` in `modules.rest.endpoints`, is the tx endpoint's path (tx/rest/rest-source.js,
+tx/library.js `restSetsFor`). Nothing names them in the library (a `rest:` source there is an
+error, saying so):
+
+```json
+"rest": { "endpoints": [ { "path": "/fhir/r4", "fhirVersion": "4.0.1", "database": { ... },
+  "initialSettings": { "txServer": "/tx/r4" } } ] }
+```
+
+- **Where**: only on that tx endpoint (`/tx/r4` here), not on the others. A `txServer` that is a
+  URL, even this server's own address, isn't a path on this server, so nothing publishes the
+  endpoint's terminology. Only config.json's `initialSettings.txServer` is looked at: the rest
+  endpoint itself uses the `txServer` in its database, which is set from config.json when the
+  database is made, so if config.json has changed since, the two differ, and the tx module says
+  so in its log.
+- **Ids**: in an id space named from the rest endpoint's path: `rest.fhir.r4` for `/fhir/r4`, so
+  a value set stored there as `warm` is `ValueSet/rest.fhir.r4-warm` on the tx endpoint.
+- **What**: the current version of each resource of those types that isn't deleted (its
+  `version` element is its version, not its history). They are read as the endpoint's FHIR
+  version, and converted.
+- **Precedence**: they take precedence over everything else: the endpoint's value set or code
+  system with a url (and version) is the one used, whatever the packages say.
+- **Changes**: a new or changed code system is picked up within a minute (the code system list
+  update); value sets and concept maps a few seconds after the endpoint writes one, when a request
+  next uses one. Every tx process reads the endpoint's database itself, read only, so it doesn't
+  matter which processes run the rest module. Until the rest module has made the database, the
+  source is empty, and it tries again every 30 seconds.
+- **Who can see them**: they are as public as the tx server: anyone who can use it can read and
+  use them, whatever the endpoint's own access rules. The endpoint passes its own terminology
+  requests on to the tx server (rest/README.md, Terminology).
 
 ### Default Marker (`!`)
 
@@ -801,6 +871,11 @@ All errors are returned as FHIR OperationOutcome resources:
   }]
 }
 ```
+
+A JSON body (application/fhir+json or application/json) with a property more than once in
+the same object is refused with a 400: parsing keeps only one of them, so the request isn't
+the one that was sent. The issues are like the Java validator's (message id
+`DUPLICATE_JSON_PROPERTY_REJECTED`, in the request's Accept-Language; `library/fhir/json-duplicates.js`).
 
 ## Notes
 

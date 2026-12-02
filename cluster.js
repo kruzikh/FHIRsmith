@@ -13,9 +13,11 @@
  * nginx's default). It is not built to face clients itself. It:
  *
  *  - starts the master (node server.js --role=master), waits until it is ready (it says so
- *    on its IPC channel once it listens), then starts the workers (--role=tx-worker) one
- *    after another, each once the one before is ready, each with its own instance code and
- *    port; exits 1 if the master exits maxStartFailures times without ever being ready
+ *    on its IPC channel once it listens), then the rest module's jobs process (--role=jobs,
+ *    when the rest module is enabled and server.cluster.jobsProcess isn't false; it gets no
+ *    requests) and the workers (--role=tx-worker) one after another, each once the one
+ *    before is ready, each with its own instance code and port; exits 1 if the master exits
+ *    maxStartFailures times without ever being ready
  *  - routes: a request with X-Cache-Id to the process that issued it (by the id's prefix);
  *    $closure, the syndication feed, the source info pages and everything that isn't a tx
  *    endpoint to the master; any other tx request to the tx process with the fewest
@@ -26,6 +28,12 @@
  *    + Retry-After
  *  - lets cheap requests (by method and path: the fast lane) use fastLaneExtra more slots
  *    than maxOutstanding, ahead of the others, leaving them normalMinSlots
+ *  - sends a tx request with a body over heavyLaneMinBytes (by Content-Length), or in or for
+ *    XML (heavyLaneXml), and no cache-id to the heavy lane's process(es) (heavyLaneProcesses
+ *    tx-workers, the last ones), and keeps other requests off such a process while it has one:
+ *    parsing a large body (and the work on what it holds), or reading or writing a large
+ *    resource as XML, holds a process's event loop for seconds, and this keeps that to one
+ *    process
  *  - sends no new requests to a process that answered 503 for cooldownSeconds, while
  *    another can take them
  *  - answers 504 for a process that hasn't begun its response in upstreamTimeoutSeconds, and
@@ -37,7 +45,7 @@
  *  - restarts a tx-worker held over the memory guard's refusal threshold for recycleSeconds
  *    with no request at work
  *  - every statusSeconds, passes the master a snapshot of every process's memory, caches and
- *    work, for its status panel (library/cluster-status.js)
+ *    work, for its status panel (library/cluster/cluster-status.js)
  *  - on SIGTERM or SIGINT, stops taking connections, lets the requests in progress finish,
  *    then stops the processes (each shuts down as a single server does)
  *
@@ -47,16 +55,19 @@
 const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
-const { checkInstanceCode, bindAddress, connectAddress, ROLE_TRIM_ALLOCATOR, READY } = require('./library/role');
-const { ClusterMetrics, METRIC, SNAPSHOT } = require('./library/cluster-metrics');
-const { PendingCounts, COUNTS, COUNTS_INTERVAL_MS } = require('./library/cluster-counts');
-const { CacheFanout, ASK: CACHES_ASK, DONE: CACHES_DONE } = require('./library/cluster-caches');
-const { PendingClusterEvents, CLUSTER_EVENTS, KINDS } = require('./library/cluster-events');
-const { readCgroupAnon, readCgroupStat, readProcessMemory } = require('./library/cgroup-memory');
-const { buildSnapshot, STATUS, CLUSTER_STATUS, STATUS_INTERVAL_MS } = require('./library/cluster-status');
-const { thresholds } = require('./library/memory-guard');
-const { defaultWorkers, describeDecision } = require('./library/worker-count');
-const { englishMessage } = require('./library/i18nsupport');
+const { checkInstanceCode, bindAddress, connectAddress, ROLE_TRIM_ALLOCATOR, READY, workerModules, jobsProcess, FRONT_DOOR_ENV } = require('./library/cluster/role');
+
+// the jobs process's instance code (library/cluster/role.js): it issues no cache-ids, so gets no requests
+const JOBS_CODE = 'j1';
+const { ClusterMetrics, METRIC, SNAPSHOT } = require('./library/cluster/cluster-metrics');
+const { PendingCounts, COUNTS, COUNTS_INTERVAL_MS } = require('./library/cluster/cluster-counts');
+const { CacheFanout, ASK: CACHES_ASK, DONE: CACHES_DONE } = require('./library/cluster/cluster-caches');
+const { PendingClusterEvents, CLUSTER_EVENTS, KINDS } = require('./library/cluster/cluster-events');
+const { readCgroupAnon, readCgroupStat, readProcessMemory } = require('./library/monitor/cgroup-memory');
+const { buildSnapshot, STATUS, CLUSTER_STATUS, STATUS_INTERVAL_MS } = require('./library/cluster/cluster-status');
+const { thresholds } = require('./library/monitor/memory-guard');
+const { defaultWorkers, describeDecision } = require('./library/cluster/worker-count');
+const { englishMessage } = require('./library/i18n/i18nsupport');
 const { formatDuration } = require('./tx/operation-context');
 
 const TX_ISSUE_TYPE = 'http://hl7.org/fhir/tools/CodeSystem/tx-issue-type';
@@ -116,6 +127,16 @@ const FAST_LANE_MAX_BYTES = 1024;
 // while other requests wait, the fast lane leaves them this many of a process's slots, so
 // heavy work goes on during a flood of cheap requests
 const NORMAL_MIN_SLOTS = 4;
+// a tx request with a body over HEAVY_LANE_MIN_BYTES (Content-Length) and no cache-id goes to
+// the heavy lane: the last HEAVY_LANE_PROCESSES tx-workers. A validator's request with its
+// value sets inline is 10-100 KB; the bodies that held tx.fhir.org's event loop for 2-5 s
+// (2026-11-24: parsing them, then indexing the expansions in them) are tens of MB
+const HEAVY_LANE_MIN_BYTES = 1024 * 1024;
+const HEAVY_LANE_PROCESSES = 1;
+// XML is read and written in JavaScript on the event loop, several times slower than JSON, and
+// the largest responses are XML (ICD-10-CM, 13.7 MB). It is also rare: 67 of 46,000 requests
+// on tx.fhir.org (2026-11-24), so the lane can take all of it
+const HEAVY_LANE_XML = true;
 const GB = (b) => (b / 2 ** 30).toFixed(1);
 const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'expect'];
 
@@ -124,7 +145,7 @@ const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-connection', 'transfer-en
  * @param {string[]} argv - process.argv.slice(2)
  * @param {Object} env - process.env
  * @param {Object} config - config.json
- * @param {Object} [cpu] - for tests: the CPU inputs (library/worker-count.js, cpuInputs)
+ * @param {Object} [cpu] - for tests: the CPU inputs (library/cluster/worker-count.js, cpuInputs)
  */
 function loadSettings(argv, env, config, cpu = {}) {
   const flags = {};
@@ -145,16 +166,19 @@ function loadSettings(argv, env, config, cpu = {}) {
   if (workersGiven !== undefined && !/^\d+$/.test(String(workersGiven))) {
     throw new Error(`the number of workers (--workers, FHIRSMITH_WORKERS or server.cluster.workers) must be a whole number, not '${workersGiven}'`);
   }
-  // not given: from the CPUs, by the engine's rule (library/worker-count.js; cluster.md)
+  // not given: from the CPUs, by the engine's rule (library/cluster/worker-count.js; cluster.md)
   const workerDecision = defaultWorkers({ ...cpu, cores: cluster.cores ?? cpu.cores, rule: cluster.workerRule });
   const workers = Number(workersGiven ?? workerDecision.workers);
   const internalPort = Number(flags['internal-port'] || cluster.internalPort || port + 1);
-  // the master is on internalPort, worker n on internalPort + n
-  if (!Number.isInteger(internalPort) || internalPort < 1 || internalPort + workers > 65535) {
-    throw new Error(`the internal ports (--internal-port or server.cluster.internalPort ${internalPort}, to + ${workers} for the workers) must be port numbers`);
+  // the rest module's jobs process, after the workers (server.cluster.jobsProcess)
+  const jobs = jobsProcess(config);
+  const last = internalPort + workers + (jobs ? 1 : 0);
+  // the master is on internalPort, worker n on internalPort + n, the jobs process after them
+  if (!Number.isInteger(internalPort) || internalPort < 1 || last > 65535) {
+    throw new Error(`the internal ports (--internal-port or server.cluster.internalPort ${internalPort}, to + ${last - internalPort} for the workers${jobs ? ' and the jobs process' : ''}) must be port numbers`);
   }
-  if (port >= internalPort && port <= internalPort + workers) {
-    throw new Error(`the public port ${port} is one of the internal ports ${internalPort}-${internalPort + workers} (the master's, and one per worker): ` +
+  if (port >= internalPort && port <= last) {
+    throw new Error(`the public port ${port} is one of the internal ports ${internalPort}-${last} (the master's, and one per worker${jobs ? ', and the jobs process\'s' : ''}): ` +
       'choose server.cluster.internalPort (--internal-port) outside it');
   }
   const masterCode = checkInstanceCode(tx.instanceCode || 'm0', 'modules.tx.instanceCode');
@@ -169,16 +193,40 @@ function loadSettings(argv, env, config, cpu = {}) {
     }
     procs.push({ name: 'worker ' + code, role: 'tx-worker', code, host, port: internalPort + i, servesTx: true });
   }
+  if (jobs) {
+    if (JOBS_CODE === masterCode) {
+      throw new Error(`modules.tx.instanceCode '${masterCode}' is also the code of the jobs process: choose another`);
+    }
+    // started straight after the master (second in the list), with the launcher's own port
+    // to reach a terminology server that is a path on this server
+    procs.splice(1, 0, { name: 'jobs', role: 'jobs', code: JOBS_CODE, host, port: last, servesTx: false,
+      env: { [FRONT_DOOR_ENV]: `http://127.0.0.1:${port}` } });
+  }
   // with the shared cache any process can answer any cache-id (cluster.md, "Options")
   const sharedCache = cluster.sharedCache === true;
   const statusSeconds = Number(cluster.statusSeconds ?? STATUS_INTERVAL_MS / 1000);
+  const count = (value, name) => {
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 0) {
+      throw new Error(`server.cluster.${name} must be a whole number, 0 or more, not '${value}'`);
+    }
+    return n;
+  };
+  const flag = (value, name) => {
+    if (typeof value !== 'boolean') {
+      throw new Error(`server.cluster.${name} must be true or false, not '${value}'`);
+    }
+    return value;
+  };
   if (!(statusSeconds > 0)) {
     throw new Error(`server.cluster.statusSeconds must be a number of seconds above 0, not '${cluster.statusSeconds}'`);
   }
   return {
     port,
     procs,
-    txPaths: (tx.endpoints || []).map(e => String(e.path).replace(/\/+$/, '')),
+    // the paths the workers serve: the tx endpoints, and the rest module's when the workers run
+    // it too (server.cluster.workerModules). Every other path goes to the master
+    txPaths: [...(tx.endpoints || []).map(e => String(e.path).replace(/\/+$/, '')), ...restPaths(config)],
     drainMs: Number(cluster.drainSeconds ?? DRAIN_MS / 1000) * 1000,
     maxOutstanding: Number(cluster.maxOutstanding ?? MAX_OUTSTANDING),
     queueMs: Number(cluster.queueSeconds ?? QUEUE_MS / 1000) * 1000,
@@ -196,9 +244,25 @@ function loadSettings(argv, env, config, cpu = {}) {
     fastLaneExtra: Number(cluster.fastLaneExtra ?? FAST_LANE_EXTRA),
     fastLaneMaxBytes: Number(cluster.fastLaneMaxBytes ?? FAST_LANE_MAX_BYTES),
     normalMinSlots: Number(cluster.normalMinSlots ?? NORMAL_MIN_SLOTS),
+    heavyLaneMinBytes: count(cluster.heavyLaneMinBytes ?? HEAVY_LANE_MIN_BYTES, 'heavyLaneMinBytes'),
+    heavyLaneProcesses: count(cluster.heavyLaneProcesses ?? HEAVY_LANE_PROCESSES, 'heavyLaneProcesses'),
+    heavyLaneXml: flag(cluster.heavyLaneXml ?? HEAVY_LANE_XML, 'heavyLaneXml'),
     statusMs: statusSeconds * 1000,
     routing: { cacheAffinity: !sharedCache || cluster.cacheAffinity === true, sharedClosure: cluster.sharedClosure === true, sharedCache }
   };
+}
+
+/**
+ * The rest module's endpoint paths, when the workers run it (server.cluster.workerModules):
+ * any process can serve any rest request, since all its state is in the database.
+ * @param {Object} config
+ */
+function restPaths(config) {
+  const rest = config.modules && config.modules.rest;
+  if (!rest || !rest.enabled || !workerModules(config).includes('rest')) {
+    return [];
+  }
+  return (rest.endpoints || []).map(e => String(e.path).replace(/\/+$/, '')).filter(p => p);
 }
 
 // the path after the tx endpoint ('' for the endpoint itself), or null if not a tx path
@@ -232,6 +296,70 @@ function isFastLane(req, txPaths, maxBytes) {
   }
   const len = req.headers['content-length'];
   return req.method === 'POST' && maxBytes > 0 && FAST_OPS.test(r) && /^\d+$/.test(len || '') && Number(len) <= maxBytes;
+}
+
+/**
+ * Whether a request is in or for XML, as the server decides (acceptsXml in tx/tx.js): by
+ * _format (or format) in the query when there is one, else by Accept - XML unless it asks for
+ * HTML (a browser's Accept names XML too, after text/html). A body in XML (its Content-Type)
+ * is XML whatever the response is. _format=html/xml, the page's XML tab, is XML too: it renders
+ * the whole resource as XML. A _format in a form post's body is not seen (the launcher doesn't
+ * read bodies)
+ * @param {Object} req - url, headers
+ */
+function isXml(req) {
+  if (/xml/i.test(String(req.headers['content-type'] || ''))) {
+    return true;
+  }
+  const q = req.url.indexOf('?');
+  if (q >= 0) {
+    const params = new URLSearchParams(req.url.substring(q + 1));
+    const fmt = params.get('_format') || params.get('format');
+    if (fmt) {
+      return /xml/i.test(fmt);
+    }
+  }
+  const accept = String(req.headers.accept || '');
+  return !accept.includes('text/html') && /application\/(fhir\+xml|xml\+fhir|xml)/i.test(accept);
+}
+
+/**
+ * Whether a tx request takes the heavy lane (cluster.md): a body with a Content-Length over
+ * minBytes (0: not by size; the launcher doesn't read bodies, and a chunked body has none -
+ * nginx, buffering the request, sends one), or with xml, a request in or for XML (isXml).
+ * @param {Object} req - method, url, headers
+ * @param {string[]} txPaths
+ * @param {number} minBytes
+ * @param {boolean} [xml]
+ */
+function isHeavyLane(req, txPaths, minBytes, xml = false) {
+  if (txRest(req.url, txPaths) === null) {
+    return false;
+  }
+  const len = req.headers['content-length'];
+  if (minBytes > 0 && /^\d+$/.test(len || '') && Number(len) > minBytes) {
+    return true;
+  }
+  return xml && isXml(req);
+}
+
+/**
+ * The processes a request may go to, with the heavy lane (isHeavyLane): a heavy one, to the
+ * lane's processes that are ready (else, while none is, to any); any other, to the processes
+ * that aren't busy with a heavy one, while one that serves tx is ready (else to any). A request
+ * for the master, or for a cache-id's owner, isn't affected.
+ * @param {Object} route - from classify
+ * @param {boolean} heavy - whether the request takes the heavy lane
+ * @param {Object[]} procs - {servesTx, ready, heavy, heavyOutstanding}
+ */
+function laneProcs(route, heavy, procs) {
+  if (route.to !== 'tx') {
+    return procs;
+  }
+  const list = heavy
+    ? procs.filter(p => p.heavy)
+    : procs.filter(p => !(p.heavy && p.heavyOutstanding > 0));
+  return list.some(p => p.servesTx && p.ready) ? list : procs;
 }
 
 /**
@@ -309,7 +437,7 @@ function pickTarget(route, procs, hasRoom = () => true) {
 
 /**
  * The launcher's view of the memory guard's refusal threshold: the same limit, fraction and
- * cgroup (thresholds in library/memory-guard.js). sample(procs) gives each proc's RssAnon (0:
+ * cgroup (thresholds in library/monitor/memory-guard.js). sample(procs) gives each proc's RssAnon (0:
  * not known; Linux only) and, with the cgroup measured, how far it is over (`excess`; else null).
  * @param {Object} memory - config.server.memory
  */
@@ -322,7 +450,7 @@ function memorySampler(memory = {}) {
   };
   return {
     rejectAt,
-    // for the status snapshot (library/cluster-status.js): the guard's limit and thresholds,
+    // for the status snapshot (library/cluster/cluster-status.js): the guard's limit and thresholds,
     // and the cgroup's memory.stat when the guard measures the cgroup (else null)
     guard,
     cgroupStat: () => (group ? readCgroupStat(group) : null),
@@ -384,23 +512,36 @@ function createLauncher(settings) {
   const fastLaneExtra = settings.fastLaneExtra ?? FAST_LANE_EXTRA; // 0: no fast lane
   const fastLaneMaxBytes = settings.fastLaneMaxBytes ?? FAST_LANE_MAX_BYTES;
   const normalMinSlots = Math.min(settings.normalMinSlots ?? NORMAL_MIN_SLOTS, maxOutstanding);
-  // what each process does: every one has a role (library/role.js)
+  const heavyLaneMinBytes = settings.heavyLaneMinBytes ?? HEAVY_LANE_MIN_BYTES; // 0: no heavy lane
+  const heavyLaneProcesses = settings.heavyLaneProcesses ?? HEAVY_LANE_PROCESSES;
+  const heavyLaneXml = settings.heavyLaneXml ?? HEAVY_LANE_XML;
+  // what each process does: every one has a role (library/cluster/role.js)
   const trimAllocator = (settings.memory && settings.memory.trimAllocator) ?? ROLE_TRIM_ALLOCATOR;
   const command = settings.command || ((proc) => [process.execPath, [
     ...new Set(['--expose-gc', ...childExecArgv(process.execArgv)]), path.join(__dirname, 'server.js'),
     `--role=${proc.role}`, `--instance-code=${proc.code}`, `--port=${proc.port}`]]);
   const procs = settings.procs.map(p => ({
     // outstanding: the tx requests it has (those that wait for a slot); active: every request
-    ...p, child: null, ready: false, outstanding: 0, fastOutstanding: 0, active: 0, coolUntil: 0, timeouts: 0, failures: 0, startedAt: 0, readyAt: 0, everReady: false, exitedAt: 0, restartTimer: null,
+    ...p, child: null, ready: false, outstanding: 0, fastOutstanding: 0, heavy: false, heavyOutstanding: 0, active: 0, coolUntil: 0, timeouts: 0, failures: 0, startedAt: 0, readyAt: 0, everReady: false, exitedAt: 0, restartTimer: null,
     // for checkMemory: when each request in flight was sent, since when it has been over with
     // none at work, whether it is being restarted, its memory when it was ready
     sentAt: new Set(), overSince: 0, recycling: false, readyMemory: null,
-    // the figures it last sent for the status snapshot (library/cluster-status.js)
+    // the figures it last sent for the status snapshot (library/cluster/cluster-status.js)
     statusFigures: null,
     // since when it has been unavailable after an exit or recycle (0: it hasn't), for the daily report
     downSince: 0,
     agent: new http.Agent({ keepAlive: true, maxSockets: 256, timeout: settings.upstreamIdleMs || UPSTREAM_IDLE_MS })
   }));
+  // the heavy lane: the last heavyLaneProcesses tx-workers, if that leaves another process
+  // serving tx (otherwise every request would be in the lane, and there's no lane)
+  const laneWorkers = procs.filter(p => p.role === 'tx-worker').slice(-heavyLaneProcesses);
+  const heavyLane = (heavyLaneMinBytes > 0 || heavyLaneXml) && heavyLaneProcesses > 0 && laneWorkers.length === heavyLaneProcesses &&
+    procs.filter(p => p.servesTx).length > heavyLaneProcesses;
+  if (heavyLane) {
+    for (const p of laneWorkers) {
+      p.heavy = true;
+    }
+  }
   const metrics = new ClusterMetrics(procs, {
     // the memory graph's Total and threshold lines: the cgroup when the guard measures it
     rejectAt: memory.rejectAt, group: Boolean(memory.guard && memory.guard.group),
@@ -408,9 +549,9 @@ function createLauncher(settings) {
   });
   // the workers' request counts, on their way to the master's statistics
   const pendingCounts = new PendingCounts();
-  // the caches page, server wide: every process's caches (library/cluster-caches.js)
+  // the caches page, server wide: every process's caches (library/cluster/cluster-caches.js)
   const cacheFanout = new CacheFanout(procs, { timeoutMs: settings.cachesTimeoutMs });
-  // what the launcher saw, on its way to the master's daily report (library/cluster-events.js)
+  // what the launcher saw, on its way to the master's daily report (library/cluster/cluster-events.js)
   const pendingEvents = new PendingClusterEvents();
   let eventsTimer = null;
   let server = null;
@@ -468,7 +609,7 @@ function createLauncher(settings) {
     return own.length ? own.reduce((a, m) => a + m.anon, 0) : null;
   }
 
-  // The status snapshot (library/cluster-status.js): what each process last sent, and what the
+  // The status snapshot (library/cluster/cluster-status.js): what each process last sent, and what the
   // launcher reads itself
   function statusSnapshot(now = Date.now()) {
     const self = readProcessMemory('self');
@@ -509,8 +650,8 @@ function createLauncher(settings) {
     }
   }
 
-  // Pass the workers' request counts (library/cluster-counts.js) and what the launcher saw
-  // (library/cluster-events.js) on to the master, once it is ready: it is listening by then.
+  // Pass the workers' request counts (library/cluster/cluster-counts.js) and what the launcher saw
+  // (library/cluster/cluster-events.js) on to the master, once it is ready: it is listening by then.
   // One lot at a time; a lot that can't be delivered is kept for the next try (more arriving,
   // or the master becoming ready)
   function delivery(pending, type) {
@@ -562,7 +703,7 @@ function createLauncher(settings) {
       proc.readyMemory = null;
       proc.statusFigures = null;
       metrics.state(proc.code, 'starting');
-      const child = spawn(cmd, args, { stdio: ['inherit', 'inherit', 'inherit', 'ipc'], env: process.env });
+      const child = spawn(cmd, args, { stdio: ['inherit', 'inherit', 'inherit', 'ipc'], env: proc.env ? { ...process.env, ...proc.env } : process.env });
       proc.child = child;
       child.on('message', message => {
         if (proc.child === child && message && message.type === METRIC && metrics.record(proc.code, message)) {
@@ -675,7 +816,7 @@ function createLauncher(settings) {
     if (lostToRestart(w)) {
       return true;
     }
-    const target = pickTarget(w.route, procs, p => !full(p, w.fast));
+    const target = pickTarget(w.route, heavyLane ? laneProcs(w.route, w.heavy, procs) : procs, p => !full(p, w.fast));
     if (!target) {
       countEvent(KINDS.notReady);
       fail(w.res, 503, 'No server process is ready to take this request; try again shortly');
@@ -685,7 +826,7 @@ function createLauncher(settings) {
       return false;
     }
     // only the tx requests, which wait for a slot, take one
-    forward(w.req, w.res, target, w.fast, w.route.to !== 'master' && w.req.method !== 'OPTIONS');
+    forward(w.req, w.res, target, w.fast, w.route.to !== 'master' && w.req.method !== 'OPTIONS', w.heavy);
     return true;
   }
 
@@ -758,6 +899,8 @@ function createLauncher(settings) {
     proxied++;
     const w = { req, res, route: classify(req.url, req.headers, settings.txPaths, settings.routing) };
     w.fast = fastLaneExtra > 0 && w.route.to !== 'master' && isFastLane(req, settings.txPaths, fastLaneMaxBytes);
+    // a request with a cache-id goes to its owner, whatever its size
+    w.heavy = heavyLane && w.route.to === 'tx' && isHeavyLane(req, settings.txPaths, heavyLaneMinBytes, heavyLaneXml);
     if (send(w)) {
       return;
     }
@@ -785,13 +928,16 @@ function createLauncher(settings) {
     }, ms);
   }
 
-  function forward(req, res, target, fast = false, counted = true) {
+  function forward(req, res, target, fast = false, counted = true, heavy = false) {
     inFlight++;
     target.active++;
     if (counted) {
       target.outstanding++;
       target.fastOutstanding += fast ? 1 : 0;
     }
+    // a heavy-lane request: until it's done, the other requests go elsewhere (laneProcs)
+    heavy = heavy && target.heavy;
+    target.heavyOutstanding += heavy ? 1 : 0;
     const sent = { at: Date.now() };
     target.sentAt.add(sent);
     let released = false;
@@ -810,6 +956,7 @@ function createLauncher(settings) {
           target.outstanding--;
           target.fastOutstanding -= fast ? 1 : 0;
         }
+        target.heavyOutstanding -= heavy ? 1 : 0;
         target.sentAt.delete(sent);
         sendWaiting();
       }
@@ -1046,10 +1193,17 @@ function createLauncher(settings) {
       server.listen(settings.port, resolve);
     });
     sizeWorkers(master);
-    log(`listening on port ${settings.port}; starting ${procs.length - 1} worker(s)`);
+    const others = procs.filter(p => p !== master);
+    log(`listening on port ${settings.port}; starting ${others.filter(p => p.role === 'tx-worker').length} worker(s)` +
+      (others.some(p => p.role === 'jobs') ? ' and the jobs process' : ''));
     log(`limits: maxOutstanding ${maxOutstanding}, queueSeconds ${queueMs / 1000}, ownerQueueSeconds ${ownerQueueMs / 1000}, cooldownSeconds ${cooldownMs / 1000}, upstreamTimeoutSeconds ${upstreamTimeoutMs / 1000}, writeTimeoutSeconds ${writeTimeoutMs / 1000}, ` +
       `fastLaneExtra ${fastLaneExtra}, fastLaneMaxBytes ${fastLaneMaxBytes}, normalMinSlots ${normalMinSlots}, memoryHeadroomGB ${headroom / 2 ** 30}, drainSeconds ${settings.drainMs / 1000}, ` +
       `trimAllocator ${trimAllocator}, statusSeconds ${statusMs / 1000}, recycleSeconds ${recycleMs / 1000}` + (recycleMs > 0 ? ` (a tx-worker ${memory.describe} that long, with no request at work, is restarted)` : ' (never)'));
+    const laneRules = [heavyLaneMinBytes > 0 ? `with a body over ${heavyLaneMinBytes} bytes` : null, heavyLaneXml ? 'in or for XML' : null].filter(r => r);
+    log(heavyLane
+      ? `heavy lane: tx requests ${laneRules.join(' or ')}, without a cache-id, go to ${laneWorkers.map(p => p.code).join(', ')}, ` +
+        'which other requests avoid while it has one (heavyLaneMinBytes, heavyLaneXml, heavyLaneProcesses)'
+      : `heavy lane: off (${laneRules.length > 0 && heavyLaneProcesses > 0 ? `it needs more than ${heavyLaneProcesses} process(es) serving tx, ${heavyLaneProcesses} of them tx-workers` : 'heavyLaneMinBytes is 0 and heavyLaneXml false, or heavyLaneProcesses is 0'})`);
     if (recycleMs > 0) {
       memoryTimer = setInterval(checkMemory, settings.recycleCheckMs || RECYCLE_CHECK_MS);
       memoryTimer.unref();
@@ -1079,7 +1233,7 @@ function createLauncher(settings) {
     const workers = procs.filter(p => p.role === 'tx-worker');
     const decided = (fitText) => {
       if (settings.workerDecision) {
-        log(describeDecision(settings.workerDecision, procs.length - 1, fitText, !settings.workersDefault));
+        log(describeDecision(settings.workerDecision, procs.filter(p => p.role === 'tx-worker').length, fitText, !settings.workersDefault));
       }
     };
     const perProcess = memory.sample([master]).own.get(master) || 0;
@@ -1103,7 +1257,7 @@ function createLauncher(settings) {
         metrics.series.delete(p.code);
       }
     }
-    const starting = procs.length - 1;
+    const starting = procs.filter(p => p.role === 'tx-worker').length;
     decided(`memory fits ${Math.max(0, fits)}`);
     if (fits < 1) {
       log(`WARNING memory: ${line}: even 1 worker leaves too little room; starting ${starting}: raise the limit, or run a single server`);
@@ -1203,14 +1357,14 @@ function createLauncher(settings) {
 
 async function main() {
   // cluster.js --check: config.json, the launcher's settings, and each process's configuration
-  // (library/config-check.js); nothing is started
-  if (require('./library/config-check').wantsCheck(process.argv.slice(2))) {
-    process.exit(require('./library/config-check').runCheck(process.argv.slice(2), process.env, { cluster: true, loadSettings }));
+  // (library/server/config-check.js); nothing is started
+  if (require('./library/server/config-check').wantsCheck(process.argv.slice(2))) {
+    process.exit(require('./library/server/config-check').runCheck(process.argv.slice(2), process.env, { cluster: true, loadSettings }));
   }
-  const folders = require('./library/folder-setup');
+  const folders = require('./library/server/folder-setup');
   let launcher;
   try {
-    const config = require('./library/config-reader').readConfig(folders.filePath('config.json'));
+    const config = require('./library/utils/config-reader').readConfig(folders.filePath('config.json'));
     launcher = createLauncher(loadSettings(process.argv.slice(2), process.env, config));
   } catch (error) {
     console.error(`cluster.js: ${error.message}`);
@@ -1229,4 +1383,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { loadSettings, classify, isFastLane, pickTarget, createLauncher, memorySampler, childExecArgv };
+module.exports = { loadSettings, classify, isFastLane, isHeavyLane, isXml, laneProcs, pickTarget, createLauncher, memorySampler, childExecArgv };

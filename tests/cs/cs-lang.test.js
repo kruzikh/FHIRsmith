@@ -4,7 +4,7 @@ const {
   IETFLanguageCodeFilter,
   LanguageComponent 
 } = require('../../tx/cs/cs-lang');
-const { Languages, Language } = require('../../library/languages');
+const { Languages, Language } = require('../../library/i18n/languages');
 const { FilterExecutionContext} = require('../../tx/cs/cs-api');
 const {OperationContext} = require("../../tx/operation-context");
 const {Designations} = require("../../tx/library/designations");
@@ -351,7 +351,7 @@ describe('IETF Language CodeSystem Provider', () => {
     test('should not support text search', async () => {
       await expect(
         provider.searchFilter(new FilterExecutionContext(), 'english', false)
-      ).rejects.toThrow('Text Search is not supported');
+      ).rejects.toThrow('Text search is not supported for the code system');
     });
 
     test('should indicate filters are not closed', async () => {

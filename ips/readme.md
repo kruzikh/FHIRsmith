@@ -9,11 +9,6 @@ FHIR endpoint and web pages. It runs at `/ips` when `modules.ips.enabled` is tru
 "ips": {
   "enabled": true,
   "database": "ips/ips-content.db",
-  "adminUsername": "admin",
-  "adminPassword": "<secret>",
-  "sessionSecret": "<random string>",
-  "cookieSecure": true,
-  "loginAttemptsPerWindow": 20,
   "maxSize": 10485760,
   "rateLimit": { "windowMinutes": 1, "max": 60 },
   "processing": { "enabled": true, "intervalSeconds": 5 },
@@ -22,10 +17,8 @@ FHIR endpoint and web pages. It runs at `/ips` when `modules.ips.enabled` is tru
 ```
 
 Everything is in one SQLite database; a relative path resolves under the data folder's
-`databases` directory. The administrator's login is `adminUsername` (default `admin`) with
-`adminPassword` - without a password there is no administrator, so nothing can be created.
-`sessionSecret` signs the login cookie; `cookieSecure: false` is for local testing over
-plain http (see the publisher's notes on nginx and `X-Forwarded-Proto`). `maxSize` is the
+`databases` directory. Users and logins are the server's ([library/security/auth](../library/security/auth/README.md)):
+the module has no logins or passwords of its own. `maxSize` is the
 biggest document accepted, in bytes; `rateLimit` is submissions per IP address (`max: 0`
 turns it off). `txServer` is the terminology server the module uses - for links from the
 terminology view to code systems, and for the analysis of documents: either an http(s) URL
@@ -35,9 +28,12 @@ network. Without it there are no links and no analysis.
 
 ## Projects, the administrator, and managers
 
-`/ips` lists the projects. The administrator logs in at `/ips/login` and, at
-`/ips/admin/projects` and `/ips/admin/users`, creates and deletes projects and users, and
-says which users manage which projects. The administrator also looks after the
+`/ips` lists the projects. The server's administrators (logged in at `/auth/login`), at
+`/ips/admin/projects`, create and delete projects, and say which of the server's users manage
+which projects (the ips "manager" role for the project, which is also on the user's page,
+`/auth/admin/users`). The projects page offers as managers only the users with the
+**IPS Project Admin** role (`ips project-admin`), which the administrator gives on the user's
+page; a manager who loses the role is shown, and stays a manager, until taken off. The administrators also look after the
 [clinical profiles](#clinical-profiles) and the [national profiles](#national-profiles),
 which apply across all projects. A project has a code - 2-32 lower case letters,
 digits and hyphens, fixed once it exists - and lives at `/ips/{code}`. Deleting a project
@@ -45,17 +41,23 @@ deletes its documents.
 
 A project's managers (and the administrator) can:
 
-- set the project's submission token at `/ips/{code}/settings`. When one is set, a document
-  can only be submitted with it: in the `token` field of the submission form, or as
-  `Authorization: Bearer <token>` on a `POST`. Managers can read the token back, so it is
-  stored as it is, not hashed
+- say who may submit, at `/ips/{code}/settings` (*Who may submit*): a submission token, users,
+  both, or neither (anyone). With both, either will do:
+  - **the token**: a document is submitted with it in the `token` field of the submission form,
+    or as `Authorization: Bearer <token>` on a `POST`. Managers can read the token back, so it
+    is stored as it is, not hashed
+  - **users**: *any logged in user*, or *approved users* - those the server's administrator
+    gives the ips *Submit documents* role for the project (`ips submitter`, on the user's page;
+    the project's managers count as approved). On the pages a user logs in; on the API they
+    send their own API token (`Authorization: Bearer fhs_...`, made on their account page) -
+    never a session cookie. The document records who submitted it ("from {name} ({login})")
 - delete documents, and put a document back in the processing queue
 
-Logins work as the publisher's and the testing module's do: a session cookie
-(`ips.sid`, SameSite=Lax, HTTPS-only unless `cookieSecure` is false), bcrypt password
-hashes, a rate limited login, an Origin check and a CSRF token on every form post - except
+Logins are the server's: its session cookie, an Origin check and a CSRF token on every form post - except
 the submission form, which anyone may post (with the project's token, if it has one), so it
-carries no CSRF token and starts no session; the Origin check still applies.
+carries no CSRF token and starts no session; the Origin check still applies. A logged in user's
+submissions (the form, the editors, adding a document from the viewer) carry the CSRF token,
+since they ride on the session.
 
 ## Limits
 
@@ -73,24 +75,57 @@ A document is an R4 `Bundle` of type `document` whose first entry is a `Composit
 subject is a `Patient` in the bundle. Nothing else about its content is checked (that is for
 processing, later), except that no narrative in it - any resource's `text.div`, or a
 section's - may have active content (script, event handlers, `javascript:` URLs, frames,
-forms and the like; see `library/narrative-check.js`), because the web site shows the
+forms and the like; see `library/fhir/narrative-check.js`), because the web site shows the
 narratives as they are.
+
+Decimals keep their precision (`library/fhir/fhir-json.js`): a `70.50` in a document is stored,
+returned, searched, copied for processing, shared, and shown in a generated narrative as
+`70.50`, not `70.5`; so are the quantities the editors compose.
+
+A document with a property more than once in the same object is refused (400, with an issue
+for each, like the Java validator's: `library/fhir/json-duplicates.js`), on the API and the submit page:
+parsing keeps only one of them, so the document would be stored without the other.
 
     POST /ips/{code}/Bundle
     Content-Type: application/fhir+json
-    Authorization: Bearer <token>        (only if the project has one)
+    Authorization: Bearer <token>        (the project's token, or a user's API token, if the project needs one)
 
 or paste the JSON (or pick a file) at `/ips/{code}/submit`. The server gives the document its
 id - a serial number, one series across all projects - sets `meta.lastUpdated` to the time it
 was received, and drops `meta.versionId`: documents can't be changed once received.
 Responses follow the spec: `201 Created` with a `Location` header, and the stored document,
 or nothing (`Prefer: return=minimal`), or an OperationOutcome (`Prefer: return=OperationOutcome`).
-Errors are OperationOutcomes: 400, 401 (token), 413 (too big), 415 (not JSON), 429 (rate
+Errors are OperationOutcomes: 400, 401 (no token or user, or a wrong one), 403 (a user who isn't approved), 413 (too big), 415 (not JSON), 429 (rate
 limit). The submitter's IP address is recorded, for tracing abuse, and never returned.
 
     GET /ips/{code}/Bundle/{id}          the document (JSON), or a view of it for a browser
     GET /ips/{code}/Bundle?{params}      search
     GET /ips/{code}/metadata             CapabilityStatement
+
+`$document` gives the API what the source view's banner gives a browser
+([OperationDefinition](OperationDefinition-ips-document.json), referred to from the
+CapabilityStatement):
+
+    GET /ips/{code}/Bundle/{id}/$document?source=modified&system-sign=true&patient-notes=true
+    POST /ips/{code}/Bundle/{id}/$document    (a Parameters resource)
+
+Parameters: `source` (`original`, the default, or `modified`), `format-type` (below), and the
+booleans `user-sign` (as the owner of the API token in `Authorization: Bearer` - 401 without one,
+409 if they have no key pair to sign with), `system-sign`, `patient-notes` (the patient's
+comments; nothing added, and no error, when there are none) and `regenerate-narrative`. The copy
+is made as the web page makes it: any patient notes section (LOINC 51855-5) removed, the
+narrative regenerated, signed, then the patient's comments added as the first section (not
+signed). What comes back is chosen by `format-type` when it is given - `json`, `pdf`, `zip`,
+`shl` or `vhl` - whatever `Accept` says; otherwise by `Accept` (or `_format`, which takes the same
+mime types): `application/fhir+json` or `application/json` (the default), `application/zip`,
+`application/pdf`, or `image/png` (a VHL's QR code; `format-type=shl` for an SHL's); anything
+else is 406. The ZIP and the PDF are made on the server (`ips/export.js`): the PDF is the same
+content as the browser's - the title, the patient, the date and each section's narrative, with
+the document attached - laid out as text in the standard PDF fonts (tables as rows of cells, no
+images; characters outside Windows-1252 show as `?`). An SHL or VHL answer is the QR code as a
+PNG (`image/png`), with the link it carries in `X-Health-Link`, the manifest in
+`X-Health-Link-Manifest` and the expiry in `X-Health-Link-Expires`. `$document` shares the
+rate limit of sharing and of the web page's signed downloads.
 
 A browser (or `_format=html`) gets pages: `/ips/{code}` is the project's page - its name
 and description in a banner, "Submit a document" (and, for managers, "Settings") buttons,
@@ -99,8 +134,12 @@ processing status; the FHIR parameters below work there too), and at the foot a
 documentation section with the endpoint's URL, the CapabilityStatement link and a table of
 the requests it answers - and `/ips/{code}/Bundle/{id}` shows the document.
 The document page's header names the patient, the document's date, when and how it was
-received and its size, with links to the FHIR JSON and to download it (`?download=1`, sent
-as an attachment named `ips-{code}-{id}.json`). Below it, the processing pipeline is shown
+received and its size, with a link to the FHIR JSON. The source view has a banner of what
+can be done with the copy it shows (the original, or the modified copy): download it - as JSON
+(`?download=1`, sent as an attachment named `ips-{code}-{id}.json`; `&source=modified` for the
+modified copy, `ips-{code}-{id}-modified.json`), a ZIP, or a PDF with the document attached (both
+made in the browser, by `doc-actions.js`, as the editors make them) - and share it as an SHL or
+a VHL, when sharing is set up. Below the header, the processing pipeline is shown
 as one connected line: Received, then each step in the order it runs, coloured by where it
 is (tick: done, cross: failed, gear: running, moon: waiting - the step's note, or for
 managers the reason it failed, on hover); each step links to the view that shows its work.
@@ -185,7 +224,7 @@ takes submitted documents in turn, marks each `processing`, runs the pipeline's 
 it (`ips/pipeline.js`), and marks it `processed` with the steps' notes, or `error` with the
 message of the step that failed. Each step's own state (`waiting`, `running`, `done` or
 `failed`, with its note or error) is kept in its result row as it goes, which is what the
-document page's step line shows; processing again clears every step's result first. The pipeline, in order, will be: determine the document's **jurisdiction**; **analyse** each resource; **translate** CodeableConcepts
+document page's step line shows; processing again clears every step's result first. The pipeline, in order, will be: check the document's **signatures**; determine the document's **jurisdiction**; **analyse** each resource; **translate** CodeableConcepts
 to the international terminologies; generate the **narrative**; **validate** the document; validate it against the
 **national profiles**; measure its quality with PIQI; check it against the **clinical profiles**; **assess** it with AI; and run it into the [**reports**](#reports). Translation, the narrative,
 validation, the analysis, the national profiles, the **terminology check**, the clinical profiles check and the AI assessment exist so far (PIQI does not). A step keeps what it finds in one of two places: as a result stored against the
@@ -207,9 +246,47 @@ failed, nor when it was skipped (its result says `skipped`). The page refreshes 
 seconds unless that is turned off (remembered in the browser). Managers can
 queue a document again from its page, though not while it is being processed.
 
+### Signatures
+
+The first step (`ips/pipeline.js`, `signatures`) checks the document's signatures, with `verify()` in
+`ips/signatures.js` - whose header is the contract for it: the document (a copy of it as stored), a KeyProvider,
+and when the server received the document; it returns a list of outcomes, each a status (`error`, `warning`,
+`information`), the key id it is about (or none), and a description. The KeyProvider (`ips/signature-keys.js`)
+finds keys by id (`getKeyById`) or by the public key a signature carries (`getKeyByPublicKey`, so a key in a
+signature's certificate is still checked against the key store, where it may have been revoked), in the server's
+key store ([library/security/keystore](../library/security/keystore/README.md)); with the key store off, it knows no keys. The
+outcomes are kept as the step's result and shown at the top of the analysis view.
+
+Signing is `sign()` in the same file. The source view's banner has Sign choices above the downloads and shares:
+the logged in user (enabled when they have a key pair, in the key store, of one of the types
+`signatures.signingKeyTypes` lists) and the system (enabled when it has one). With either ticked, the JSON, ZIP and
+PDF downloads and the SHL and VHL shares are of a signed copy of whichever copy is shown, made by the server when
+asked (`POST {document}/signed`, `{source, user, system}`; the share forms' `signUser` and `signSystem`) and not
+kept: the server loads the private keys from the key store (each load is logged there) and gives `sign()` the
+document and a signer for each - the public key (as the KeyProvider gives it), the private key, and the key's
+permalink (`/keys/key/{id}`). Signing as yourself needs a login (and, as every logged in post, the CSRF token);
+the system signs for anyone, but no more often than `signing.systemSeconds` (10) apart for any one address. The
+choices need scripts, and a public URL for the keys' links (`auth.publicUrl`, or `hostName` - never the request's
+Host, which anyone can set): without one, there is no signing. What the signatures say: the system's, only that the
+document hasn't been changed since it left this server - nothing about where it came from, or whether it is right;
+the user's, that they asked for it to be signed, and it names them (`sign()` gets their name, login and email).
+`verify()` makes no network requests (it gets keys from the KeyProvider, or the signature itself), and has 60
+seconds; `sign()` has 30. `sign()` is not written yet: it gives the document back as it was. They don't go into the document's
+status line, and a check that fails is an error outcome, not a failed step. `verify()` itself is not written yet: it
+says so, as an information outcome.
+
+Patient notes: `verify()` gets the document without any patient notes section (LOINC 51855-5),
+since a copy downloaded or shared with the patient's comments has them added there after
+signing. And a patient notes section the document arrives with becomes its patient comment (the
+Patient Comments tab), its narrative converted to markdown with
+[turndown](https://github.com/mixmark-io/turndown) (`ips/patient-comments.js`): pure markdown -
+text that looks like HTML is escaped, a table row becomes its cells with ` | ` between, images are
+dropped - and at most 30000 characters. Only when the document has no comment yet: one written
+on the tab isn't overwritten by processing again.
+
 ### Jurisdiction
 
-The first step (`ips/nationality.js` - the code still calls it nationality) works out which jurisdiction the document is
+The second step (`ips/nationality.js` - the code still calls it nationality) works out which jurisdiction the document is
 from, as far as the document says. Jurisdiction rather than nation, because there are IPS specifications at smaller
 (Canadian provinces) and bigger (the EU) levels than a nation. Few national IGs give a way to tell, so this is a short list of signs, to grow as more are found:
 
@@ -226,7 +303,7 @@ decided, and why.
 
 ### Analysis
 
-The first step (`ips/analysis.js`), over the document as submitted. It walks the same tree
+The analysis step (`ips/analysis.js`), over the document as submitted. It walks the same tree
 as the structure view (`ips/structure.js`) and, for each resource there (once, where it is
 first met; contained resources too) and for the Composition section by section (the
 Composition itself without its sections), keeps a list of findings, by the node's key
@@ -377,7 +454,7 @@ fatal issues). A profile whose package can't be loaded, or that the validator ca
 reason and counts as not checked; it doesn't stop the pipeline. With no national profiles there is nothing to do, and no
 validator is needed; with some, the step fails, as validation does, without a configured, running validator.
 
-The document's **National Profiles** view lists the profiles as they were when the document was processed, with the
+The document's **Jurisdictional Profiles** view lists the profiles as they were when the document was processed, with the
 outcome (passed, failed, or not checked) and the issue counts for each; a profile's page shows its validation as the
 validation view shows the base validation (`?view=national&np={n}`). The packages loaded for national profiles stay
 loaded in the validator alongside its own (`packages`), so two national IGs that define the same things differently can
@@ -464,7 +541,7 @@ The service is an account - provider, base URL, model, API key - of one of two s
 Groq, Ollama, Azure and others speak (so a routing service is just a base URL), or
 `anthropic`, the Messages API. A project may keep its own account (its managers enter it on
 the settings page; the key is encrypted at rest with AES-256-GCM under `modules.ips.aiKeySecret`,
-else the `sessionSecret`, so a copy of the database is not a copy of the account); a
+else the module's old `sessionSecret` if it is still in the configuration, so a copy of the database is not a copy of the account); a
 project with none uses the server's default, `modules.ips.ai`; with neither, the step is
 skipped. Each project may make `dailyCap` assessments in a rolling day (its own setting,
 else the server's, else 50; the calls are counted in `ai_calls`), and a document bigger
@@ -603,6 +680,44 @@ keeps the model in localStorage until it is submitted. The older way to submit
 builds the document, checks it as a submission is checked, and stores it, or hands it back
 as a file.
 
+The editor can follow a [clinical profile](#clinical-profiles): `?profile=profile-{id}` (or the
+bare id), with a project or without; an unknown profile is 404. The compose page (`/ips/{code}/compose`) lists the general editor, the patient editor, and then each clinical
+profile, which opens the general editor following it. A banner names the profile.
+Its section rules narrow each section's choices: a section it has a rule for can't be left out
+(and opens), `hasData()` rules out narrative, an entry rule rules out narrative and empty, and
+`isKnown()` leaves nil known as the only reason to be empty. A choice that isn't allowed is
+greyed out rather than taken away, since a loaded document may already have made it. The
+profile's guided input is shown at the head of each section, under the entries / narrative /
+empty choice: a list on a faint yellow background, a guide to a line - first a Dismiss button, then its questions in order, each with
+its input at the end of its text (yes/no, a choice of its answers, a date, a value and unit -
+one of its units, when it names any), then Apply when there is something to answer and a
+resource to make. A dismissed guide is greyed out and cut to one line, starting with a tick,
+"handled" (clicked, it brings the guide back). Guides for a section the editor doesn't have (the Patient Story, another code) are shown
+above the sections, under their section's title. The answers and what is dismissed are kept in
+the model (`model.guidance`), so the draft keeps them; the composer ignores them.
+
+Apply makes what the guide's resource makes of the answers - so far only `Condition:problem` (the
+others' Apply is disabled) - from the first question, which must be answered: yes is a problem
+row with clinical status active and verification confirmed, no is inactive and refuted. The row
+has the guide's code, and a recordedDate of now. Each of the other questions with an answer and
+a definition goes into the row's field with that path (`Condition.onset[x]`, `Condition.severity`
+...) when the answer fits it: a date into a date field, a choice into a coded field, or a select
+that has the code. Anything else is skipped, and display questions never do anything. The row
+takes the place of the row the guide made before (applying it again replaces it), or of the
+section's untouched blank row, or is added as the next entry; the section shows its entries, and
+the guide is marked handled. The build makes the row a Condition like any other: the patient as
+its subject, and the IPS problem-list-item category. When the editor opens a document (Edit on
+its page, a file, a test patient), a guide whose code a Condition in its section already has is
+handled already.
+
+Every problem row has a recordedDate: a field the form doesn't show (`hidden`, type `datetime`),
+which it stamps with the time as it makes the row, and the build fills with the time it is built
+when a row doesn't have it (`stamp`); a document's own is kept.
+
+A guide with questions to answer must have a resource for the answers to make, a yes/no first
+question (the one they depend on - the only kind there is for now), and, with a yes/no question,
+a code: the profile editor refuses it otherwise.
+
 ### The patient IPS editor
 
 `/ips/{code}/compose/patient` (or `/ips/compose/patient`) is the form that was the Patient
@@ -660,7 +775,7 @@ The service is an account - provider, base URL, model, API key - of one of two s
 Groq, Ollama, Azure and others speak (so a routing service is just a base URL), or
 `anthropic`, the Messages API. A project may keep its own account (its managers enter it on
 the settings page; the key is encrypted at rest with AES-256-GCM under `modules.ips.aiKeySecret`,
-else the `sessionSecret`, so a copy of the database is not a copy of the account); a
+else the module's old `sessionSecret` if it is still in the configuration, so a copy of the database is not a copy of the account); a
 project with none uses the server's default, `modules.ips.ai`; with neither, the step is
 skipped. Each project may make `dailyCap` assessments in a rolling day (its own setting,
 else the server's, else 50; the calls are counted in `ai_calls`), and a document bigger
@@ -711,7 +826,7 @@ come back as a list for the page to show.
 
 A clinical profile says what a kind of clinical document is expected to contain. It is a StructureDefinition: a profile on Bundle (the document) with one element, the root, whose constraints are the expectations. Each constraint has a description and a FHIRPath expression on the document. Profiles are shared across all projects (`/ips/StructureDefinition`). Everyone can see them; only the administrator creates, edits, uploads and deletes them.
 
-The administrator edits only the title and the constraints. The server sets everything else:
+The administrator edits only the title, the constraints and the guided input (below). The server sets everything else:
 
 - the id: `profile-` plus a random private id;
 - the url: `[base]/ips/StructureDefinition/profile-{id}`, fixed when the profile is made;
@@ -722,9 +837,22 @@ The administrator edits only the title and the constraints. The server sets ever
 Most expectations take one of two shapes, using the module's own [FHIRPath functions](#fhirpath-functions):
 
 ```
-Bundle.section(system, code [, min, max]).exists()
-Bundle.section(system, code [, min, max]).entry(system, code [, min, max]).exists()
+Bundle.section(system, code).exists()
+Bundle.section(system, code).isKnown()
+Bundle.section(system, code).where(isKnown() and sameSubject()).exists()
+Bundle.section(system, code)[.where(checks)].entry(system, code [, min, max]).exists()
 ```
+
+The section has no bounds (more than one of the same section is a corner case IPS documents
+don't have: a `section()` with bounds is an other rule). What it must be is up to three checks,
+in this order: `isKnown()` (must be asked/known), `hasData()` (must have supporting entries)
+and `sameSubject()` (about the same Patient). One check on its own is the rule; more than one,
+or any with an entry part, go in a `where()`. `isKnown()`: the section has no emptyReason, or a
+nil known one (`list-empty-reason#nilknown`) - any other emptyReason is not known. `hasData()`:
+the section has an emptyReason, or else entries. `sameSubject()` on a section: it has no focus,
+or its focus is the Composition's subject. On no section they give nothing (so the rule fails),
+and on anything that isn't a section, false. They are the Java `DocumentFunctions`' (the
+validator's) as well as `ips/fhirpath-ips.js`'s.
 
 Rules about the resources in the document, whatever section they are in, take a third shape:
 
@@ -734,19 +862,58 @@ Bundle.resources(system, code [, type]).{the rest of the rule}
 
 Entries and resources can be matched by value set instead of by one code: `Bundle.section(...).entryIn(valueSet [, min, max]).exists()`, and `Bundle.resourcesIn(valueSet [, type])...`. Sections are always matched by code. An example rule: `Bundle.resources('http://snomed.info/sct', '38341003', 'Condition').all(clinicalStatus.coding.code = 'active')`.
 
-The editor (`/ips/StructureDefinition/new`, or Edit on a profile) is in three parts, and so is the page that shows a profile:
+A new profile is made on the list page (`/ips/StructureDefinition`) from just a title (`POST /ips/StructureDefinition` with `{title}`), and its rules and guided input are added on its own page, which is in four parts:
 
-- **Required sections and entries:** the first two shapes, each a row of a table with four columns (the section, its cardinality, the entry code and its cardinality).
+- **Required sections and entries:** the first shape, each a row of a table: the section, with its checks as three checkboxes in a row (must be asked/known, must have supporting entries, about the same Patient), the entry code and its cardinality.
 - **Rules about resources:** the third shape, each a row of a table with four columns (the type, which is optional, the system, the code, and the rest of the rule as FHIRPath starting with a dot).
 - **Other rules:** any other FHIRPath.
+- **Guided input:** below.
 
-The page that shows a profile is the same for everyone. Its first part is a table of three columns: the **Expectation** (the description), the **Section** (an IPS section by its title, or `system|code`) and the **Entry** (`Code is system|code`, or `Code is in` a value set, by its title, or its URL when the title isn't known). A code system is shown by name when it is a known one. A cardinality, `[m..n]`, follows a section or an entry unless it is `1..1` or not given (none means at least one). The second part is also a table of three columns: the **Expectation**, the **Resource Set** (the type, as `MedicationAdministrations where` or `Any resource where`, then the code as in the Entry column) and the **Rule**, which is the rest of the expression in words where it is one of these: `.exists()` is "Must be present somewhere"; `.all(sameSubject())` is "Patient must match the Document"; `.x.exists()` and `.x.y.exists()` are "Must have an x" and "Must have an x.y" (no deeper); `.conformsTo(url)` (or `.all(conformsTo(url))`) is "Conform to" the profile, named by its title when it is one of the clinical profiles or by its jurisdiction and package when it is a national profile; and `.category.hasCoding(system, code [, version])` (or inside `.all()`) is "Has category system|code". Any other rest is shown as FHIRPath, and so are the other rules. On the same page the administrator edits the rules one at a time: each row has Edit and Delete, and each part has an Add button. Add and Edit open a dialog for the one rule - the expectation, then the parts of the rule, each with what it means (for a rule about resources, what must be true of them is a choice: present somewhere, the patient matches the document's, an element, conformance to a profile, a category, or other FHIRPath), and the FHIRPath it makes - and Save stores that one rule by itself (`POST /ips/StructureDefinition/{id}/constraint` to add, `.../constraint/{key}` to change, `.../constraint/{key}/delete` to delete). An edited rule keeps its key. The full editor is still there (Edit all), for the title, or for many changes at once.
+The page that shows a profile is the same for everyone. Its first part is a table of three columns: the **Expectation** (the description), the **Section** (an IPS section by its title, or `system|code`) and the **Entry** (`Code is system|code`, or `Code is in` a value set, by its title, or its URL when the title isn't known). A code system is shown by name when it is a known one. A section's checks follow it, in words (must be asked/known, must have supporting entries, about the same Patient). A cardinality, `[m..n]`, follows an entry unless it is `1..1` or not given (none means at least one). The second part is also a table of three columns: the **Expectation**, the **Resource Set** (the type, as `MedicationAdministrations where` or `Any resource where`, then the code as in the Entry column) and the **Rule**, which is the rest of the expression in words where it is one of these: `.exists()` is "Must be present somewhere"; `.all(sameSubject())` is "Patient must match the Document"; `.x.exists()` and `.x.y.exists()` are "Must have an x" and "Must have an x.y" (no deeper); `.conformsTo(url)` (or `.all(conformsTo(url))`) is "Conform to" the profile, named by its title when it is one of the clinical profiles or by its jurisdiction and package when it is a national profile; and `.category.hasCoding(system, code [, version])` (or inside `.all()`) is "Has category system|code". A code given by system and code (an entry's, a resource set's, a category's) is followed by its display, from the terminology server's `$lookup`: the rules don't carry displays, and a code alone tells a reader little. The lookups are asked together and kept in the module's cache (the one the narrative step uses); the page waits for them at most 5 seconds, and a code the server doesn't know, or can't answer for, is shown without one. Any other rest is shown as FHIRPath, and so are the other rules. On the same page the administrator edits the rules one at a time: each row has Edit and Delete, and each part has an Add button. Add and Edit open a dialog for the one rule - the expectation, then the parts of the rule, each with what it means (for a rule about resources, what must be true of them is a choice: present somewhere, the patient matches the document's, an element, conformance to a profile, a category, or other FHIRPath), and the FHIRPath it makes - and Save stores that one rule by itself (`POST /ips/StructureDefinition/{id}/constraint` to add, `.../constraint/{key}` to change, `.../constraint/{key}/delete` to delete). An edited rule keeps its key. Rename changes the title (`POST .../title`; the name follows it). There is no full editor any more: an old link to one (`.../edit`) lands on the profile's page.
 
 A rule moves between the parts when it is switched between table and FHIRPath, and it lands in the part whose shape it fits. A section is one of the IPS sections, or any code in any system. An entry or resource code is a code in a named code system (SNOMED CT, LOINC, ICD-10...) or in any other given by URL, and it is looked up on the terminology server (`GET /ips/lookup?system=&q=`, for the administrator only). Choosing "In a value set..." as the system matches entries or resources by value set instead. The code box becomes a value set search (`GET /ips/lookup-vs?q=`, for the administrator only): this module's own value sets that match the title come first, then the terminology server's (a `ValueSet?title=` search). A suggestion shows its title, with its URL underneath. A canonical can also be typed or pasted in, with `|version` to pin a version. When the editor opens, it looks up the title of each value set by URL (`?url=`). If the terminology server doesn't know a value set, it says so as a warning, not an error: the value set has to be known when documents are checked, not when the profile is saved. A cardinality is blank (no bounds) or `min..max`, where max may be `*`. Before a profile is saved, every expression is parsed and run once against an empty document. That catches unknown functions and wrong numbers of arguments as well as syntax errors.
 
-A profile can be downloaded as JSON (`?download=1`), and a downloaded profile can be uploaded again as a new profile, with a new id, url and keys. An upload must be no more than a profile like this: a profile on Bundle with no snapshot, and one differential element (the root) carrying constraints that have only a key, an `error` severity, a description, an expression and a source. Anything more is rejected, with the reasons. A profile downloaded when clinical profiles were on Composition is accepted and moved onto Bundle, as profiles already stored are when the server starts: `Composition.section(...)` becomes `Bundle.section(...)`, and any other `Composition.x` becomes `Bundle.entry.resource.ofType(Composition).x`.
+A profile can be downloaded as JSON (`?download=1`), and a downloaded profile can be uploaded again as a new profile, with a new id, url and keys. An upload must be no more than a profile like this: a profile on Bundle with no snapshot, and one differential element (the root) carrying constraints that have only a key, an `error` severity, a description, an expression and a source - and guided input, as below. Anything more is rejected, with the reasons. A profile downloaded when clinical profiles were on Composition is accepted and moved onto Bundle, as profiles already stored are when the server starts: `Composition.section(...)` becomes `Bundle.section(...)`, and any other `Composition.x` becomes `Bundle.entry.resource.ofType(Composition).x`.
 
 As FHIR: `GET /ips/StructureDefinition` is a searchset of them all, and `GET /ips/StructureDefinition/{id}` is one of them.
+
+### Guided input
+
+Guided input is questions for the people filling a document in, about a section. When a profile
+has any, it contains a Questionnaire (`#Q`), and has an extension
+`http://www.healthintersections.com.au/fhir/StructureDefinition/input-guide` for each guide, in
+order, with these sub-extensions:
+
+- `questionnaire` (canonical, 1..1): `#Q`;
+- `question` (id, 1..*): the linkIds of its questions in the Questionnaire, in order. The server
+  makes them (`q` and 8 random hex digits, so one is never used again), keeps a question's linkId
+  for as long as the question is kept, and takes a question's item out of the Questionnaire when
+  the question goes (and the Questionnaire, when the last guide goes). People never see them;
+- `section` (Coding, 1..1): the section the questions are about - one of the IPS sections, or any
+  code, as `system|code`, so sections other than the IPS ones can be guided too;
+- `resource` (code, 0..1): what the answers make - `Condition:problem`, `Condition:diagnosis`,
+  `Observation:vitals`, `MedicationStatement` or `AllergyIntolerance` (the class after the colon
+  changes how it is used);
+- `code` (Coding, 0..1): the resource's code - only with a resource.
+
+A question has text, a type - `display`, `boolean`, `quantity`, `date` or `choice` - and
+optionally a definition: a path in a resource (`Condition.onset[x]`), kept in the
+Questionnaire as `http://hl7.org/fhir/StructureDefinition/Condition#Condition.onset[x]`. A
+choice has its answers (Codings, as `answerOption`); a quantity may name its units (Codings,
+UCUM by default, as `questionnaire-unitOption` extensions).
+
+The page shows the guided input as a table - Section, Questions (each with its type), Resource,
+Code - grouped by section: the IPS sections in the IPS order, then other sections as they first
+appear; in a section, the guides' own order. The administrator adds, edits and deletes a guide at
+a time, and moves it up or down within its section (`POST .../guide` to add, `.../guide/{n}` to
+change, `.../guide/{n}/delete`, `.../guide/{n}/move` with `direction` up or down - n is the
+guide's place among the extensions). The dialog has the section (the same chooser as the rules),
+the questions (added, deleted and moved up and down; answers and units with the code system and
+code lookup), the resource, and its code. Saving a profile's rules or title leaves its guided
+input as it is. An upload keeps its guided input, with new linkIds; anything more than this - an
+extension other than input-guide, a contained resource other than `#Q`, more in the
+Questionnaire or its items than the above, or a guide naming a question the Questionnaire
+doesn't have - is refused.
 
 ## National profiles
 
@@ -783,12 +950,12 @@ A report has a title, a description, what it runs over, the ViewDefinition and i
 - **Runs over** - *the documents as submitted*, *the documents as processed* (the analysed copy: translations,
   generated narrative), or *the validation outcomes*. Over the documents, the view is of Bundle - the document - and
   walks to what it wants (`"forEach": "entry.resource.ofType(Condition)"`), with references resolved inside the
-  document (`library/sql/memory-provider.js`: `urn:uuid:` and RESTful fullUrls, then type and id). Over the validation
+  document (`library/fhir/sql-on-fhir/memory-provider.js`: `urn:uuid:` and RESTful fullUrls, then type and id). Over the validation
   outcomes, the view is of OperationOutcome, and sees the validation step's outcome for each document. National profile
   outcomes are not included.
 - **The ViewDefinition** - R4 (the documents are R4: `fhirVersion` is set to `4.0.1` when it isn't given, and must
   include it when it is). Its name names the report and its table, so it can't be changed once the report is made, and must
-  be unique. Every column needs a type. It is checked first for what the runner needs (`library/sql`), then by the FHIR
+  be unique. Every column needs a type. It is checked first for what the runner needs (`library/fhir/sql-on-fhir`), then by the FHIR
   validator, with the SQL on FHIR IG loaded (`modules.ips.reports.package`, `org.sql-on-fhir.ig#2.0.0` by default),
   against the IG's ViewDefinition logical model; its errors stop the report being saved. `getResourceKey()` and
   `getReferenceKey()` give the document's id, then the resource's key (`1234/Patient/p1`; a resource with no id is
@@ -818,7 +985,7 @@ The CSV download has the columns as they are.
 
 The tables are in a SQLite database of their own (`modules.ips.reports.database`, by default `ips-reports.db` beside the
 IPS database), so that rebuilding one, or a statement gone wrong, can't touch anything else. Each has a `ViewRowKey`,
-`_project`, `_document`, then the view's columns, typed as library/sql's SQLite storage types them. When a report is
+`_project`, `_document`, then the view's columns, typed as library/fhir/sql-on-fhir's SQLite storage types them. When a report is
 added, or its view or what it runs over changes, its table is rebuilt in the background: the processing queue, after
 the documents waiting, builds a new table (`_build_{name}`) from every document the pipeline has finished with, a few at
 a time (`buildBudgetMs`, 2000 ms a turn), then swaps it in for the old one - which is shown meanwhile, with a note.
@@ -833,14 +1000,16 @@ runaway statement would otherwise hold the server.
 
 ## FHIRPath functions
 
-`ips/fhirpath-ips.js` adds two functions to fhirpath.js, for expressions on IPS documents:
+`ips/fhirpath-ips.js` adds these functions to fhirpath.js, for expressions on IPS documents (the Java `DocumentFunctions` in org.hl7.fhir.core, which the validator runs, has the same):
 
 - `section(system, code [, min, max])`: the input is documents (Bundles) or Compositions. On a document it moves into the document's Composition by itself, which is why a clinical profile's rules, evaluated on the document, can say `Bundle.section(...)`. For each input, it returns the Composition's sections, nested ones included, whose `code` has a coding with that system and code.
 - `resources(system, code [, type])`: the input is documents, or anything in one (a Composition, say). It returns every resource in the document whose `code`, `medicationCodeableConcept` or `vaccineCode` has a coding with that system and code, and that is of the given type when a type is given.
 - `entryIn(valueSet [, min, max])` and `resourcesIn(valueSet [, type])`: as `entry()` and `resources()`, but they match a code in a value set (a canonical, with or without `|version`) rather than one given code. A resource is in when any coding of its code is. These two ask a terminology server, so the evaluation must be asynchronous (`evaluateAsync`), with a `membership` function in the options. A `MembershipSession` (`ips/membership.js`, made by the module's `membershipSession()`) provides one: it asks `ValueSet/$validate-code` with the CodeableConcept, only for what a rule actually reaches. Within a session, each question is asked once, and there's a budget of 500 per document. Definite answers are also kept in the module's cache, so the next document doesn't ask again. When the server can't answer (it doesn't know the value set, say), the answer is "not a member" for that run, and the session's `unresolved()` lists the value set and the server's message, so a rule that failed for that reason can be told apart from one that plainly failed. The module's own value sets (`ips/valuesets/`) are sent with the question, so any server can answer for them; any other value set must be one the server knows.
 - `entry(system, code [, min, max])`: the input is sections, usually from `section()`. For each one, it returns its resolved entries whose `code`, `medicationCodeableConcept` or `vaccineCode` has a coding with that system and code. `medicationReference` is not followed.
+- `isKnown()` and `hasData()`: the input is sections. `isKnown()` is true when each has no `emptyReason`, or a nil known one (`list-empty-reason#nilknown`); `hasData()` when each has an `emptyReason`, or else entries. Empty on no input; false for anything that isn't a section of a Composition.
+- `sameSubject([other])`: on a section, true when it has no `focus`, else whether the focus is the subject of `other` (or, without it, of the section's Composition); on a resource, whether its `subject` (or `patient`) is `other`'s (or, without it, the document's Composition's). References are the same when their reference strings are, else when their identifiers' system and value are. Empty when the input or `other` isn't one item, or a subject is missing.
 
-`min` and `max` are optional (both or neither), and `max` may be `'*'`. The bounds apply to each input item: when the number found is outside them, that item adds nothing. That isn't an error. References are resolved in the Bundle the section is in, or failing that the Bundle the expression was evaluated on:
+`min` and `max` are optional (both or neither), and `max` may be `'*'`. Without them, `section()` is `1..1` - a document with two of the same section has none, for a rule - and `entry()` and `entryIn()` are `0..*` (no bounds), as in the Java `DocumentFunctions`. The bounds apply to each input item: when the number found is outside them, that item adds nothing. That isn't an error. References are resolved in the Bundle the section is in, or failing that the Bundle the expression was evaluated on:
 
 - absolute `fullUrl`s (`urn:uuid:`, `http…`) match as they are;
 - a relative `Type/id` is resolved against the base of the Composition's `fullUrl`, or matched by type and id when there's no usable base;
@@ -865,15 +1034,18 @@ one can't be shared until the document has been processed). Each makes a QR code
 page, to scan or copy, with what the code carries in a box beside a Copy button, and the
 link to the manifest; without scripts, the same lands on its own page. The steps are the
 ones the healthintersections.com.au passport page takes, here on the server (`ips/share.js`):
-an entry is created on the SHL server (`POST {shl}/create`, with the server's password and
-the number of days the copy lives), the document (the original or the modified one) is encrypted
+an entry is created on the SHL server (`POST {shl}/create`, as this server itself or with an API
+token, and the number of days the copy lives), the document (the original or the modified one) is encrypted
 as a JWE (`dir` / `A256GCM`, a random key) and uploaded (`POST {shl}/upload`), and the
 shlink payload - the manifest link, the key, flag `U`, a label naming the patient - is
 base64url-encoded. An SHL's code carries `{viewer}#shlink:/{payload}`; a VHL's carries
 `HC1:` and the SHL server's signature of `shlink://{payload}` (`POST {shl}/sign`: a
 COSE_Sign1 of the GDHCN payload, deflated and base45). The SHL server is this server's own
-shl module (`"server": "/shl"`, dispatched in-process, the password taken from
-`modules.shl.password` unless given) or another FHIRsmith's (an https URL and its password).
+shl module (`"server": "/shl"`, dispatched in-process, as this server itself) or another
+FHIRsmith's (an https URL, and `token`: an API token of a user there with the shl "create" role).
+A URL that is this server's own shl module - the host of `hostName` or `auth.publicUrl`, and
+`/shl` - is treated as `"/shl"`: no token. Anyone who can see a document can share it; the
+server makes the link as itself, so they don't need to log in.
 Shares are rate-limited as submissions are, and a document whose JWE is over 2MB is not
 shared this way. The QR codes are made with `qrcode-generator`, error correction L.
 

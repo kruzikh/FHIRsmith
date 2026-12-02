@@ -5,11 +5,11 @@ const path = require('path');
 const { normaliseExternalSystem } = require('../../tx/importers/import-loinc.module');
 const { LoincServices, LoincServicesFactory, LoincProviderContext } = require('../../tx/cs/cs-loinc');
 const { OperationContext } = require('../../tx/operation-context');
-const {validateParameter} = require("../../library/utilities");
+const {validateParameter} = require("../../library/utils/utilities");
 const {Designations, SearchFilterText} = require("../../tx/library/designations");
 const {TestUtilities} = require("../test-utilities");
 const {CodeSystem} = require('../../tx/library/codesystem');
-const { Languages, Language } = require('../../library/languages');
+const { Languages, Language } = require('../../library/i18n/languages');
 const { LOINC_TESTING_DB, importLoincTestingDb, loincTestingDbCopy } = require('../loinc-testing-db');
 
 describe('LOINC Module Import', () => {
@@ -1517,6 +1517,26 @@ describe('LOINC Provider', () => {
       params = [];
       await provider.extendLookup('LA6576-8', ['sct'], params);
       expect(mappingProps(params).map(p => p.value.code)).toEqual(['10828004']);
+    });
+
+    // A code-valued property carries the display of the code it names as its description,
+    // so a reader of the $lookup response needn't look each code up
+    test('code-valued properties have the code\'s display as their description', async () => {
+      const params = [];
+      await provider.extendLookup('100007-4', ['COMPONENT'], params);
+      const component = params.find(p => p.name === 'property' && p.part[0].valueCode === 'COMPONENT');
+      expect(component.part.find(x => x.name === 'value').valueCode).toBe('LP430726-2');
+      expect(component.part.find(x => x.name === 'description').valueString)
+        .toBe('Demonstrates knowledge of pain management');
+
+      const parents = [];
+      await provider.extendLookup('LP14355-9', ['parent'], parents);
+      const parent = parents.find(p => p.name === 'property' && p.part[0].valueCode === 'parent');
+      expect(parent.part.find(x => x.name === 'description').valueString).toBe('Renal function');
+    });
+
+    test('expansion properties do not carry the description', async () => {
+      expect(await provider.properties('100007-4', ['COMPONENT'])).toEqual([{ code: 'COMPONENT', valueCode: 'LP430726-2' }]);
     });
 
     // LP14355-9 Creatinine is listed under LP31398-8 Renal function on two paths in

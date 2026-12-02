@@ -54,7 +54,7 @@ const { TxParameters } = require('../params');
 const { Issue, OperationOutcome, buildOperationOutcome, outcomeFromError } = require('../library/operation-outcome');
 const { debugLog } = require('../operation-context');
 const { NARROWER, EQUIVALENT } = require('../closure/closure-store');
-const { VersionUtilities } = require('../../library/version-utilities');
+const { VersionUtilities } = require('../../library/fhir/version-utilities');
 
 // parameters that configure a table, and so are only accepted when it is initialised
 const CONFIG_PARAMS = ['tx-resource', 'useSupplement', 'system-version', 'check-system-version', 'force-system-version'];
@@ -419,7 +419,7 @@ class ClosureWorker extends TerminologyWorker {
   async workOutAdd(table, name, conceptParams, memo) {
     // replay the table's configuration: its code systems, and its version rules
     const stored = { resourceType: 'Parameters', parameter: this.store.getParams(table.id) };
-    this.setupAdditionalResources(stored);
+    await this.setupAdditionalResources(stored);
     const txp = new TxParameters(this.opContext.i18n.languageDefinitions, this.opContext.i18n);
     txp.readParams(stored);
 

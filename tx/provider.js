@@ -1,19 +1,18 @@
 const { chooseImplicitValueSetFactory } = require('./library/implicit-valuesets');
 const { CodeSystem } = require("./library/codesystem");
-const { assertNoActiveContent } = require('../library/narrative-check');
-const {VersionUtilities} = require("../library/version-utilities");
+const { assertNoActiveContent } = require('../library/fhir/narrative-check');
+const {VersionUtilities} = require("../library/fhir/version-utilities");
 const { FhirCodeSystemProvider} = require("./cs/cs-cs");
 const {OperationContext} = require("./operation-context");
 const {TerminologyError} = require("./library/errors");
-const {validateParameter, validateOptionalParameter, validateArrayParameter} = require("../library/utilities");
+const {validateParameter, validateOptionalParameter, validateArrayParameter} = require("../library/utils/utilities");
 const path = require("path");
-const {PackageContentLoader} = require("../library/package-manager");
+const {PackageContentLoader} = require("../library/fhir/package-manager");
 const {PackageValueSetProvider} = require("./vs/vs-package");
 const ValueSet = require("./library/valueset");
 const {PackageConceptMapProvider} = require("./cm/cm-package");
 const { applyIdPrefix, CORE_PREFIX } = require("./library/resource-ids");
 const { thoVersionsOf } = require("./library/tho-precedence");
-const { CodeSystemFactoryProvider } = require("./cs/cs-api");
 const { VirtualCodeSystemProvider } = require("./cs/cs-virtual");
 
 
@@ -24,9 +23,22 @@ const { VirtualCodeSystemProvider } = require("./cs/cs-virtual");
 const RESOLVE_CODES_CONCURRENCY = 8;
 
 /**
+ * How long resolveCodes() goes before it lets other work run (a real turn of the event loop).
+ * A code system held in memory (LOINC, CodeSystem resources) locates a code without any I/O,
+ * so its awaits resolve at once, and the codes of a whole include - with ?_showAll=true, tens
+ * of thousands of them - were located in one unbroken piece of compute: 4.4 s on tx.fhir.org
+ * (2026-11-24). As the renderer's RENDER_YIELD_MS
+ */
+const RESOLVE_CODES_YIELD_MS = 25;
+
+/**
  * fn over items, at most `limit` at a time, with the results in the order of the items.
  */
 async function mapConcurrently(items, limit, fn) {
+  // a real array: its length is its items', not a value someone sent
+  if (!Array.isArray(items)) {
+    throw new TypeError('mapConcurrently: items must be an array');
+  }
   const results = new Array(items.length);
   let next = 0;
   const worker = async () => {
@@ -246,6 +258,14 @@ class Provider {
       return null;
     }
     const servers = await this.ecosystem.findServers(system, version, this.fhirVersion, opContext);
+    const vurl = system + (version ? '|' + version : '');
+    if (servers == null) {
+      const why = this.ecosystem.whyNoServers(system, version, this.fhirVersion);
+      if (why) {
+        // the registry couldn't be asked: not the same as no server having it
+        opContext.noteEcosystemProblem(vurl, why);
+      }
+    }
     // a server has to have the content of the code system (complete or fragment, unless it's
     // authoritative for it: see EcosystemResolver.listVersions) - and the version: the one asked
     // for, or, for a version that is a url, the latest release of it (a SNOMED CT edition asked
@@ -256,7 +276,15 @@ class Provider {
       const server = s.url;
       const versions = await this.ecosystem.listVersions(server, system, opContext, s.authoritative);
       if (versions == null) {
-        opContext.log('Not using ' + server + ' for ' + system + ': it doesn\'t have the content');
+        const why = this.ecosystem.whyUnavailable(server, system, s.authoritative);
+        if (why) {
+          // it couldn't be asked: if nothing else answers for the code system, the operation
+          // says so (see OperationContext.noteEcosystemProblem), not just that it isn't known
+          opContext.log('Not using ' + server + ' for ' + system + ': ' + why);
+          opContext.noteEcosystemProblem(vurl, why);
+        } else {
+          opContext.log('Not using ' + server + ' for ' + system + ': it doesn\'t have the content');
+        }
         continue;
       }
       const codes = versions.map(v => v.code);
@@ -386,7 +414,7 @@ class Provider {
       } catch (e) {
         // one unacceptable resource (e.g. contained resources the server doesn't support)
         // must not stop the rest of the package loading
-        require('../library/logger').getInstance().child({ module: 'tx' })
+        require('../library/server/logger').getInstance().child({ module: 'tx' })
           .warn(`Package ${contentLoader.pid()}: skipping CodeSystem ${resource.id || resource.filename || ''}: ${e.message}`);
         continue;
       }
@@ -693,20 +721,39 @@ class Provider {
     if (factory == null && vurlMM) {
       factory = this.codeSystemFactories.get(vurlMM);
     }
-    // A code system from a factory gives a code a link only if the factory is iteratable
-    // (US states) or has a codeLink() of its own. For the rest (RxNorm, LOINC, SNOMED CT,
-    // ...) what locate() finds would be thrown away, so they are not built or asked.
-    // That matters: RxNorm looks for a code it does not have in its archive table, which
-    // takes 36 ms a code, and 4,529 of Medication Brand Name's codes are not current.
-    const linksCodes = factory != null
-      && (factory.iteratable() || factory.codeLink !== CodeSystemFactoryProvider.prototype.codeLink);
-    const csp = linksCodes ? await this.resolveCodeProvider(opContext, factory) : null;
+    // A code from a factory's code system is checked with locate(), and one that is there gets
+    // a link: the code system page for an iteratable one (US states), the factory's own
+    // codeLink() where it has one (RxNav, the SNOMED browser...), and $lookup on this server
+    // for the rest. A code that isn't there gets none - a link to a code that doesn't exist
+    // is worse than no link. Checking costs a locate() a code, which a database-backed code
+    // system keeps cheap (RxNorm caches what it has located), except where locate() goes to
+    // another server (HGVS, OCL): those codes aren't checked, and get no link.
+    const checksCodes = factory != null && !(factory.locateCallsOut && factory.locateCallsOut());
+    const csp = checksCodes ? await this.resolveCodeProvider(opContext, factory) : null;
     let cs = this.codeSystems.get(vurl);
     if (cs == null && vurlMM) {
       cs = this.codeSystems.get(vurlMM);
     }
 
+    // one pause for all the workers: each with its own setImmediate, they'd resume one after
+    // another in the same turn, each computing another RESOLVE_CODES_YIELD_MS before the event
+    // loop got round to anything else
+    let lastYield = performance.now();
+    let pause = null;
+    const yieldIfDue = () => {
+      if (!pause && performance.now() - lastYield >= RESOLVE_CODES_YIELD_MS) {
+        pause = new Promise(resolve => setImmediate(resolve)).then(() => {
+          pause = null;
+          lastYield = performance.now();
+        });
+      }
+      return pause;
+    };
     return mapConcurrently(codes, RESOLVE_CODES_CONCURRENCY, async (code) => {
+      const due = yieldIfDue();
+      if (due) {
+        await due;
+      }
       if (csp) {
         const located = await csp.locate(code);
         const c = located ? located.context : null;
@@ -717,13 +764,10 @@ class Provider {
               description: await csp.display(c)
             }
           } else {
-             const link = factory.codeLink(c);
-             if (link) {
-               return {
-                 link: link,
-                 description: await csp.display(c)
-               }
-             }
+            return {
+              link: factory.codeLink(c) || this.lookupLink(system, version, code),
+              description: await csp.display(c)
+            };
           }
         }
       }
@@ -897,6 +941,21 @@ class Provider {
    * deleteCodeSystem).
    */
   addCodeSystem(cs) {
+    // one that takes precedence (a rest: source's, tx/rest/rest-source.js) is the default for
+    // its url, and its url|version, whatever else provides them; the others only fill gaps
+    const current = this.codeSystems.get(cs.url);
+    if (cs.takesPrecedence || (current && current.takesPrecedence)) {
+      if (cs.takesPrecedence && (!current || !current.takesPrecedence || current.vurl === cs.vurl || cs.isMoreRecent(current))) {
+        this.codeSystems.set(cs.url, cs);
+      }
+      if (cs.version) {
+        const v = this.codeSystems.get(cs.vurl);
+        if (cs.takesPrecedence || !v) {
+          this.codeSystems.set(cs.vurl, cs);
+        }
+      }
+      return;
+    }
     if (Provider.#isTHOPackage(cs.sourcePackage)) {
       // THO's code system takes over the default from a core one; the core versions stay
       const t = this.codeSystems.get(cs.url);
@@ -955,9 +1014,11 @@ class Provider {
     // THO precedence (see addCodeSystem): while a THO version survives, a core one
     // can't become the default, however recent its (reset) version looks
     const survivors = [...new Set(this.codeSystems.values())].filter(t => t.url === cs.url);
+    // (one that takes precedence first: see addCodeSystem)
+    const first = survivors.filter(t => t.takesPrecedence);
     const tho = survivors.filter(t => Provider.#isTHOPackage(t.sourcePackage));
     let existing = null;
-    for (let t of (tho.length > 0 ? tho : survivors)) {
+    for (let t of (first.length > 0 ? first : tho.length > 0 ? tho : survivors)) {
       if (!existing || t.isMoreRecent(existing)) {
         existing = t;
       }

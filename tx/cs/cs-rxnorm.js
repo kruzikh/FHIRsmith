@@ -3,8 +3,8 @@ const assert = require('assert');
 const { CodeSystem } = require('../library/codesystem');
 const { CodeSystemFactoryProvider } = require('./cs-api');
 const { BaseCSServices } = require('./cs-base');
-const {validateArrayParameter, formatDateMMDDYYYY} = require("../../library/utilities");
-const Logger = require("../../library/logger");
+const {validateArrayParameter, formatDateMMDDYYYY} = require("../../library/utils/utilities");
+const Logger = require("../../library/server/logger");
 const { guarded } = require('../library/sqlite-utilities');
 const { Issue } = require('../library/operation-outcome');
 
@@ -56,6 +56,45 @@ const RXNORM_LOAD_INDEXES = [
 ];
 
 // Filter holder for query building and iteration
+/**
+ * How many codes an RxNorm (or NCI) code system remembers locating, found or not. A page that
+ * shows a value set's codes checks each one (Provider.resolveCodes), and an RxNorm value set
+ * can list thousands, many of them not current - each of those two queries, one into the
+ * archive. The same value sets are viewed again and again, so the answers are kept: a loaded
+ * release does not change, so they never go stale, and they go when the factory does.
+ * Each entry is a concept with its displays, a few hundred bytes.
+ */
+const LOCATED_CACHE_SIZE = 20000;
+
+/**
+ * The codes a code system has located, least recently used first: Map keeps insertion order,
+ * and a hit is moved to the end. null is a code that isn't there.
+ */
+class LocatedCache {
+  constructor(size) {
+    this.size = size;
+    this.map = new Map();
+  }
+
+  /** the concept, null if the code isn't there, or undefined if not known */
+  get(code) {
+    const value = this.map.get(code);
+    if (value !== undefined) {
+      this.map.delete(code);
+      this.map.set(code, value);
+    }
+    return value;
+  }
+
+  set(code, concept) {
+    this.map.delete(code);
+    this.map.set(code, concept);
+    if (this.map.size > this.size) {
+      this.map.delete(this.map.keys().next().value);
+    }
+  }
+}
+
 class RxNormFilterHolder {
   constructor() {
     this.sql = '';
@@ -120,6 +159,7 @@ class RxNormServices extends BaseCSServices {
     this.reltypes = sharedData.reltypes;
     this.totalCodeCount = sharedData.totalCodeCount;
     this.textIndex = !!sharedData.textIndex;
+    this.located = sharedData.located || null;
   }
 
   close() {
@@ -278,6 +318,20 @@ class RxNormServices extends BaseCSServices {
     assert(!code || typeof code === 'string', 'code must be string');
     if (!code) return { context: null, message: 'Empty code' };
 
+    // Concepts in the cache are shared between requests: what is filled in on one later
+    // (its SUPPRESS, by #isObsolete) is the same whoever fills it in
+    const known = this.located ? this.located.get(code) : undefined;
+    if (known !== undefined) {
+      return { context: known, message: known ? null : undefined };
+    }
+    const result = await this.#locateInDb(code);
+    if (this.located) {
+      this.located.set(code, result.context);
+    }
+    return result;
+  }
+
+  #locateInDb(code) {
     return new Promise((resolve, reject) => {
       let sql = `SELECT STR, TTY, SUPPRESS FROM rxnconso WHERE ${this.getCodeField()} = ? AND SAB = ?`;
 
@@ -707,8 +761,14 @@ class RxNormServices extends BaseCSServices {
       return false;
     }
 
+    // a filter that has already been run (an expansion, or a value set whose filter results are
+    // kept between requests) answers from its rows. One that hasn't is not run just to check one
+    // code: tty = SCD alone is 40,000 rows, all turned into objects on the event loop, and a
+    // client that sends its value sets as tx-resource has every filter run again on every request
+    // (tx.fhir.org, 2026-11-23). Asking the database about the one code costs a few ms, off the
+    // event loop
     if (!set.executed) {
-      await this.#executeFilter(set);
+      return (await this.filterLocate(filterContext, set, concept.code)) !== null;
     }
     if (!set.codes) {
       set.codes = new Set(set.results.map(row => row[this.getCodeField()]));
@@ -913,7 +973,8 @@ class RxNormTypeServicesFactory extends CodeSystemFactoryProvider {
         rels: [],
         reltypes: [],
         totalCodeCount: 0,
-        textIndex: false
+        textIndex: false,
+        located: new LocatedCache(LOCATED_CACHE_SIZE)
       };
 
       // the text index (rxnorm-text-index.js), or a database made before it, searched in RXNSTEMS
@@ -956,27 +1017,43 @@ class RxNormTypeServicesFactory extends CodeSystemFactoryProvider {
     return current;
   }
 
+  /**
+   * The RxNorm version (MMDDYYYY) from a database file name: the digits after the last '_',
+   * less any '-suffix' and the extension. Accepts MMDDYYYY (rxnorm_03022026.db) and
+   * YYYYMMDD (rxnorm_20261005-a.cache). Returns '??' if there's no date there.
+   */
+  static versionFromFileName(fileName) {
+    let d = require('path').basename(fileName || '');
+    if (d.includes('.')) {
+      d = d.substring(0, d.indexOf('.'));
+    }
+    if (d.includes('_')) {
+      d = d.substring(d.lastIndexOf('_') + 1);
+    }
+    if (d.includes('-')) {
+      d = d.substring(0, d.indexOf('-'));
+    }
+    if (!/^\d{8}$/.test(d)) {
+      return '??';
+    }
+    const validMonth = (m) => m >= 1 && m <= 12;
+    if (validMonth(parseInt(d.substring(0, 2), 10))) {
+      return d; // MMDDYYYY
+    }
+    if (validMonth(parseInt(d.substring(4, 6), 10))) {
+      return d.substring(4, 6) + d.substring(6, 8) + d.substring(0, 4); // YYYYMMDD
+    }
+    return '??';
+  }
+
   async #readVersion(db) {
     return new Promise((resolve, reject) => {
       db.get('SELECT version FROM RXNVer', guarded(reject, (err, row) => {
         if (err || !row) {
-          // Fallback: try to extract version from database path
-          const dbDetails = this.dbPath;
-          let version = '??';
-
-          if (dbDetails.includes('.db')) {
-            let d = dbDetails.substring(0, dbDetails.indexOf('.db'));
-            if (d.includes('_')) {
-              d = d.substring(d.lastIndexOf('_') + 1);
-            }
-            if (d.includes('-')) {
-              d = d.substring(0, d.lastIndexOf('-'));
-            }
-            if (/^\d+$/.test(d)) {
-              version = d;
-            }
-          }
-          resolve(version);
+          // Fallback: no RXNVer table (the importer didn't write one before Nov 2026),
+          // so take the release date from the file name, e.g. rxnorm_03022026.db or
+          // rxnorm_20261005-a.cache. The version is MMDDYYYY, as RxNorm names its releases.
+          resolve(RxNormTypeServicesFactory.versionFromFileName(this.dbPath));
         } else {
           resolve(row.version.toString());
         }
@@ -1072,5 +1149,6 @@ module.exports = {
   RxNormServices,
   RxNormServicesFactory,
   NCIServicesFactory,
-  RxNormConcept
+  RxNormConcept,
+  LocatedCache
 };

@@ -8,7 +8,8 @@ const { STEPS, CHECK_EXTENSION, TRANSLATION_EXTENSION } = require('../../ips/pip
 const { fakeService } = require('./fake-ai');
 const render = require('../../ips/render');
 const profiles = require('../../ips/profiles');
-const htmlServer = require('../../library/html-server');
+const htmlServer = require('../../library/html/html-server');
+const { auth, ADMIN_PASSWORD, setupAuth, mountAuth, makeUser, tokenFor, login: authLogin, csrfOf: authCsrf } = require('../helpers/auth');
 
 const quietLog = { info() {}, warn() {}, error() {}, debug() {} };
 htmlServer.useLog(quietLog);
@@ -87,9 +88,13 @@ async function makeApp(config = {}) {
   app.use(express.raw({ type: 'application/fhir+json', limit: '50mb' }));
   app.use(express.raw({ type: 'application/fhir+xml', limit: '50mb' }));
   app.use(express.json({ limit: '50mb' }));
+  // the server's users (library/security/auth): a fresh database, with the administrator 'admin'
+  setupAuth();
+  await makeUser('admin', ADMIN_PASSWORD, { admin: true, name: 'Administrator' });
+  mountAuth(app);
   const mod = new IpsModule(makeStats(), quietLog);
   await mod.initialize({
-    database: ':memory:', rateLimit: { max: 0 }, adminPassword: 'admin-secret', cookieSecure: false,
+    database: ':memory:', rateLimit: { max: 0 }, cookieSecure: false,
     processing: { enabled: false }, ...config
   }, app);
   app.use('/ips', mod.router);
@@ -104,19 +109,14 @@ function post(app, code, body, headers = {}) {
   return r.send(typeof body === 'string' ? body : JSON.stringify(body));
 }
 
-const csrfOf = async (agent) => {
-  const page = await agent.get('/ips/login');
-  return page.text.match(/name="_csrf" value="([^"]+)"/)[1];
-};
+const csrfOf = (agent) => authCsrf(agent);
 const form = async (agent, url, data = {}, headers = {}) => {
   const _csrf = await csrfOf(agent);
   return agent.post(url).type('form').set(headers).send({ ...data, _csrf });
 };
-const loginAs = async (app, login, password) => {
-  const agent = request.agent(app);
-  const res = await form(agent, '/ips/login', { login, password });
-  return { agent, res };
-};
+const loginAs = (app, login, password) => authLogin(app, login, password);
+// a manager of projects (by id), or of none
+const makeManager = (login, password, projectIds = []) => makeUser(login, password, { roles: projectIds.map(id => ['ips', 'manager', String(id)]) });
 
 describe('validateDocument', () => {
   test('accepts a well-formed document', () => {
@@ -396,7 +396,7 @@ describe('the web pages', () => {
     expect(res.status).toBe(200);
     expect(res.text).toContain('Demo Project');
     expect(res.text).toContain('For &lt;testing&gt;');
-    expect(res.text).toContain('href="/ips/login"');
+    expect(res.text).toContain('href="/auth/login?return=%2Fips"');
   });
 
   test('the project page lists and filters documents', async () => {
@@ -420,7 +420,7 @@ describe('the web pages', () => {
     mod.store.setProjectToken(1, 'secret-token');
     expect((await html('/ips/demo')).text).toContain('submit a document (this project requires a token: <code>Authorization: Bearer {token}</code>)');
     mod.store.setProjectToken(1, null);
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     expect((await agent.get('/ips/demo').set('Accept', 'text/html')).text).toContain('<a class="btn btn-default" href="/ips/demo/settings">Settings</a>');
     expect((await html('/ips/demo?name=ngu')).text).toContain('1-1 of 1 document');
     expect((await html('/ips/demo?gender=female')).text).toContain('1-1 of 1 document');
@@ -450,7 +450,8 @@ describe('the web pages', () => {
     expect(page.text).toContain('No known medications');
     expect(page.text).toContain('<a class="ips-step ips-step-waiting" title="validation - waiting" href="/ips/demo/Bundle/1?view=validation"><span class="ips-step-icon">&#9790;</span> Validation</a>');
     expect(page.text).toContain('<li class="active"><a href="/ips/demo/Bundle/1?view=narrative">Narrative</a></li>');
-    expect(page.text).toContain('<a href="/ips/demo/Bundle/1?download=1">Download</a>');
+    // downloading is in the source view's banner, not the facts
+    expect(page.text).not.toContain('?download=1');
     expect(page.text).not.toContain('Process again');
     const term = await html('/ips/demo/Bundle/1?view=terminology');
     expect(term.text).toContain('<li class="active"><a href="/ips/demo/Bundle/1?view=terminology">Terminology</a></li>');
@@ -473,13 +474,32 @@ describe('the web pages', () => {
     expect(structure.text).toContain('<td><b>Medication Summary</b> <i>(empty)</i></td>');
     // the tabs, in order
     expect([...page.text.matchAll(/<li(?: class="active")?><a href="\/ips\/demo\/Bundle\/1\?view=[a-z]+">([^<]+)<\/a><\/li>/g)].map(m => m[1]))
-      .toEqual(['Narrative', 'Structure', 'Analysis', 'Translation', 'Terminology', 'Validation', 'National Profiles', 'Clinical Profiles', 'AI Assessment', 'Source']);
+      .toEqual(['Narrative', 'Structure', 'Analysis', 'Translation', 'Terminology', 'Validation', 'Jurisdictions', 'Clinical Profiles', 'AI Check', 'Patient Comments', 'Source']);
     expect(page.text).toContain('<a href="/ips/demo/Bundle/1?view=narrative" class="active" title="The narrative in the document as it was submitted">Provided</a>');
     expect((await html('/ips/demo/Bundle/9')).status).toBe(404);
     const dl = await request(app).get('/ips/demo/Bundle/1?download=1').set('Accept', 'text/html');
     expect(dl.headers['content-type']).toMatch(/fhir\+json/);
     expect(dl.headers['content-disposition']).toBe('attachment; filename="ips-demo-1.json"');
     expect(dl.body.resourceType).toBe('Bundle');
+    // the modified copy: not until the document has been processed
+    expect((await request(app).get('/ips/demo/Bundle/1?download=1&source=modified')).status).toBe(404);
+    const modified = structuredClone(mod.store.read(1).bundle);
+    modified.id = 'modified-copy';
+    mod.store.saveAnalysed(1, modified);
+    const dlm = await request(app).get('/ips/demo/Bundle/1?download=1&source=modified').set('Accept', 'text/html');
+    expect(dlm.headers['content-disposition']).toBe('attachment; filename="ips-demo-1-modified.json"');
+    expect(dlm.body.id).toBe('modified-copy');
+    expect((await request(app).get('/ips/demo/Bundle/1?_format=json&source=modified')).body.id).toBe('modified-copy');
+    // the source view's banner: download (JSON a link; ZIP and PDF made in the browser) and share
+    const source = await html('/ips/demo/Bundle/1?view=source');
+    expect(source.text).toContain('<div class="ips-doc-banner-group"><span class="ips-doc-banner-label">Download</span><a class="btn btn-default ips-download-json" href="/ips/demo/Bundle/1?download=1" title="this document (FHIR JSON)">JSON</a>');
+    expect(source.text).toContain('data-kind="zip"');
+    expect(source.text).toContain('data-kind="pdf"');
+    expect(source.text).toContain('data-name="ips-demo-1"');
+    expect(source.text).toContain('/doc-actions.js');
+    const sourceModified = await html('/ips/demo/Bundle/1?view=source&source=modified');
+    expect(sourceModified.text).toContain('href="/ips/demo/Bundle/1?download=1&amp;source=modified"');
+    expect(sourceModified.text).toContain('data-name="ips-demo-1-modified"');
     const fhir = await request(app).get('/ips/demo/Bundle/1?_format=json').set('Accept', 'text/html');
     expect(fhir.headers['content-type']).toMatch(/fhir\+json/);
   });
@@ -517,6 +537,115 @@ describe('the web pages', () => {
   });
 });
 
+describe('who may submit: the token, users, or anyone', () => {
+  let app;
+  let mod;
+  let pid;
+  beforeEach(async () => {
+    ({ app, mod } = await makeApp());
+    pid = mod.store.createProject('demo', 'Demo', null);
+    mod.store.createProject('other', 'Other', null);
+  });
+  afterEach(() => mod.shutdown());
+
+  const bearer = (t) => ({ Authorization: `Bearer ${t}` });
+  const submitForm = async (agent, data = {}) => {
+    const page = await agent.get('/ips/demo/submit');
+    const m = page.text.match(/name="_csrf" value="([^"]+)"/);
+    return agent.post('/ips/demo/submit').type('form').send({ bundle: JSON.stringify(ips()), ...(m ? { _csrf: m[1] } : {}), ...data });
+  };
+
+  test('the manager chooses on the settings page; any logged in user, on the pages and with an API token', async () => {
+    await makeManager('mgr', 'password1', [pid]);
+    const mgr = (await loginAs(app, 'mgr', 'password1')).agent;
+    const settings = (await mgr.get('/ips/demo/settings')).text;
+    expect(settings).toContain('Who may submit');
+    expect(settings).toContain('name="users" value="any"');
+    await form(mgr, '/ips/demo/settings', { form: 'users', users: 'any' });
+    expect(mod.store.projectByCode('demo').submit_users).toBe('any');
+
+    // the API: a user's API token, not a session, and not nothing
+    const res = await post(app, 'demo', ips());
+    expect(res.status).toBe(401);
+    expect(res.headers['www-authenticate']).toBe('Bearer');
+    expect(res.body.issue[0].details.text).toMatch(/a logged in user: send the user's API token/);
+    const jane = await makeUser('jane', 'password1', { name: 'Jane Doe' });
+    const created = await post(app, 'demo', ips(), bearer(tokenFor(jane)));
+    expect(created.status).toBe(201);
+    expect(mod.store.read(Number(created.body.id), pid).submitted_by).toBe('Jane Doe (jane)');
+    const janeAgent = (await loginAs(app, 'jane', 'password1')).agent;
+    expect((await janeAgent.post('/ips/demo/Bundle').set('Content-Type', 'application/fhir+json').send(JSON.stringify(ips()))).status).toBe(401);
+
+    // the pages: log in first
+    const anon = await request(app).get('/ips/demo/submit');
+    expect(anon.text).toContain('Log in to submit documents to this project');
+    expect(anon.text).not.toContain('<textarea');
+    expect((await submitForm(request.agent(app))).status).toBe(401);
+    expect((await janeAgent.get('/ips/demo/submit')).text).toContain('You are submitting as <b>Jane Doe</b>');
+    const sent = await submitForm(janeAgent);
+    expect(sent.status).toBe(302);
+    const doc = await janeAgent.get(sent.headers.location).set('Accept', 'text/html');
+    expect(doc.text).toContain('(form) from Jane Doe (jane)');
+    // a logged in user's post carries the CSRF token
+    expect((await janeAgent.post('/ips/demo/submit').type('form').send({ bundle: JSON.stringify(ips()) })).status).toBe(403);
+    // the capability statement and the documentation say so
+    expect((await request(app).get('/ips/demo/metadata')).body.rest[0].documentation).toMatch(/requires a logged in user/);
+  });
+
+  test('approved users: those given the submitter role for the project (and its managers)', async () => {
+    mod.store.setProjectSubmitUsers(pid, 'approved');
+    const jane = await makeUser('jane', 'password1');
+    const elsewhere = await makeUser('elsewhere', 'password1', { roles: [['ips', 'submitter', String(pid + 1)]] });
+    const mgr = await makeManager('mgr', 'password1', [pid]);
+    const refused = await post(app, 'demo', ips(), bearer(tokenFor(jane)));
+    expect(refused.status).toBe(403);
+    expect(refused.body.issue[0].details.text).toMatch(/not been approved/);
+    expect((await post(app, 'demo', ips(), bearer(tokenFor(elsewhere)))).status).toBe(403);
+    expect((await post(app, 'demo', ips(), bearer(tokenFor(mgr)))).status).toBe(201);
+    auth.grant(jane, 'ips', 'submitter', String(pid));
+    expect((await post(app, 'demo', ips(), bearer(tokenFor(jane)))).status).toBe(201);
+    // the role is on the user's page, and the approved users on the settings page
+    const admin = (await loginAs(app, 'admin', ADMIN_PASSWORD)).agent;
+    expect((await admin.get(`/auth/admin/users/${elsewhere}`)).text).toContain('Submit documents');
+    const settings = (await admin.get('/ips/demo/settings')).text;
+    expect(settings).toContain('Approved: ');
+    expect(settings).toContain('<code>jane</code>');
+    expect(settings).not.toContain('<code>elsewhere</code>');
+    // logged in, not approved: told so
+    const other = (await loginAs(app, 'elsewhere', 'password1')).agent;
+    expect((await other.get('/ips/demo/submit')).text).toContain('You have not been approved to submit documents to this project');
+  });
+
+  test('the token and users: either will do; an editor submits as the user', async () => {
+    mod.store.setProjectToken(pid, 'proj-token');
+    mod.store.setProjectSubmitUsers(pid, 'any');
+    const jane = await makeUser('jane', 'password1');
+    expect((await post(app, 'demo', ips(), bearer('proj-token'))).status).toBe(201);
+    expect((await post(app, 'demo', ips(), bearer(tokenFor(jane)))).status).toBe(201);
+    const none = await post(app, 'demo', ips(), bearer('wrong'));
+    expect(none.status).toBe(401);
+    expect(none.body.issue[0].details.text).toMatch(/its submission token, or a logged in user/);
+    // the form: the token, or log in
+    const anon = (await request(app).get('/ips/demo/submit')).text;
+    expect(anon).toContain('name="token"');
+    expect(anon).toContain('log in</a>: it takes documents from users too');
+    expect((await submitForm(request.agent(app), { token: 'proj-token' })).status).toBe(302);
+    // the editor's submit, logged in: the CSRF token in a header
+    const agent = (await loginAs(app, 'jane', 'password1')).agent;
+    const page = (await agent.get('/ips/compose/general')).text;
+    const csrf = page.match(/"csrf":"([^"]+)"/)[1];
+    const mother = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '../../ips/patient-editor/test-patients/2-new-mother.json'), 'utf8'));
+    const body = { project: 'demo', bundle: mother, editor: 'general' };
+    expect((await agent.post('/ips/compose/submit').send(body)).status).toBe(403);
+    const r = await agent.post('/ips/compose/submit').set('X-CSRF-Token', csrf).send(body);
+    expect(r.status).toBe(201);
+    expect(mod.store.read(Number(r.body.id), pid).submitted_by).toBe('jane (jane)');
+    expect(page).toContain('"label":""');
+    // the project list everyone sees says what each needs
+    expect((await request(app).get('/ips/compose/general')).text).toContain('"label":"(log in, or a token)"');
+  });
+});
+
 describe('logins, administration and management', () => {
   let app;
   let mod;
@@ -525,72 +654,90 @@ describe('logins, administration and management', () => {
   });
   afterEach(() => mod.shutdown());
 
-  test('the administrator logs in with the configured login', async () => {
+  test('the administrator logs in on the server\'s login page', async () => {
     expect((await loginAs(app, 'admin', 'wrong')).res.status).toBe(401);
-    expect((await loginAs(app, 'root', 'admin-secret')).res.status).toBe(401);
-    const { agent, res } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent, res } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     expect(res.status).toBe(302);
     const page = await agent.get('/ips');
-    expect(page.text).toContain('Logged in as <b>Administrator</b>');
+    // the top menu ends with the user's name, linked to their account page
+    expect(page.text).toContain('&nbsp;|&nbsp; <a href="/auth/account" style="color: gold" title="Your account">Administrator</a></span>');
     expect(page.text).toContain('/ips/admin/projects');
-    await form(agent, '/ips/logout');
+    await form(agent, '/auth/logout');
     expect((await agent.get('/ips/admin/projects')).status).toBe(302);
+    // the module's old login page goes to the server's
+    const old = await request(app).get('/ips/login');
+    expect(old.status).toBe(302);
+    expect(old.headers.location).toBe('/auth/login?return=%2Fips');
+    expect((await request(app).get('/ips/admin/users')).headers.location).toBe('/auth/admin/users');
   });
 
-  test('the administrator\'s login name is configurable, and without a password there is none', async () => {
-    const other = await makeApp({ adminUsername: 'boss' });
-    expect((await loginAs(other.app, 'admin', 'admin-secret')).res.status).toBe(401);
-    expect((await loginAs(other.app, 'boss', 'admin-secret')).res.status).toBe(302);
-    other.mod.shutdown();
-    const none = await makeApp({ adminPassword: undefined });
-    expect((await loginAs(none.app, 'admin', '')).res.status).toBe(401);
-    none.mod.shutdown();
-  });
-
-  test('the administrator creates projects and users, and assigns managers', async () => {
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
-    expect((await form(agent, '/ips/admin/users', { login: 'mgr', name: 'Manager', password: 'password1' })).status).toBe(302);
-    expect((await form(agent, '/ips/admin/users', { login: 'short', name: 'Short', password: 'x' })).status).toBe(400);
-    expect((await form(agent, '/ips/admin/users', { login: 'admin', name: 'Impostor', password: 'password1' })).status).toBe(400);
-    expect((await form(agent, '/ips/admin/users', { login: 'mgr', name: 'Again', password: 'password1' })).status).toBe(409);
-    const userId = mod.store.userByLogin('mgr').id;
-
+  test('the administrator creates projects, and assigns the server\'s users as managers', async () => {
+    const userId = await makeUser('mgr', 'password1', { name: 'Manager', roles: [['ips', 'project-admin']] });
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     expect((await form(agent, '/ips/admin/projects', { code: 'Bad Code', name: 'X' })).status).toBe(400);
     expect((await form(agent, '/ips/admin/projects', { code: 'login', name: 'X' })).status).toBe(400);
     expect((await form(agent, '/ips/admin/projects', { code: 'demo', name: '' })).status).toBe(400);
     expect((await form(agent, '/ips/admin/projects', { code: 'demo', name: 'Demo', description: 'd', manager: String(userId) })).status).toBe(302);
     expect((await form(agent, '/ips/admin/projects', { code: 'demo', name: 'Demo 2' })).status).toBe(409);
-    const projects = mod.store.projects();
+    const projects = mod.projectsWithManagers();
     expect(projects).toHaveLength(1);
     expect(projects[0].managers.map(m => m.login)).toEqual(['mgr']);
+    expect(auth.holders('ips', 'manager', String(projects[0].id))).toEqual([userId]);
     const page = await agent.get('/ips/admin/projects');
     expect(page.text).toContain('value="' + userId + '" checked');
 
     // take the manager off, then put them back
     expect((await form(agent, `/ips/admin/projects/${projects[0].id}`, { name: 'Demo Renamed', description: '' })).status).toBe(302);
-    expect(mod.store.projects()[0].managers).toEqual([]);
+    expect(mod.projectsWithManagers()[0].managers).toEqual([]);
     expect(mod.store.projects()[0].name).toBe('Demo Renamed');
     await form(agent, `/ips/admin/projects/${projects[0].id}`, { name: 'Demo', manager: [String(userId)] });
-    expect(mod.store.projects()[0].managers).toHaveLength(1);
-    expect((await agent.get('/ips/admin/users')).text).toContain('<code>demo</code>');
+    expect(mod.projectsWithManagers()[0].managers).toHaveLength(1);
+    // and the role shows on the server's page for the user
+    expect((await agent.get(`/auth/admin/users/${userId}`)).text).toContain('demo (Demo)');
+  });
+
+  test('the projects page offers only the IPS Project Admins as managers', async () => {
+    const admin1 = await makeUser('padmin', 'password1', { roles: [['ips', 'project-admin']] });
+    const plain = await makeUser('plain', 'password1');
+    const gone = await makeUser('gone', 'password1', { roles: [['ips', 'project-admin']] });
+    auth.store.setEnabled(gone, false);
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
+    let page = (await agent.get('/ips/admin/projects')).text;
+    expect(page).toContain('IPS Project Admin');
+    expect(page).toContain(`name="manager" value="${admin1}"`);
+    expect(page).not.toContain(`name="manager" value="${plain}"`);
+    expect(page).not.toContain(`name="manager" value="${gone}"`);
+    // someone who isn't one can't be made a manager here
+    await form(agent, '/ips/admin/projects', { code: 'demo', name: 'Demo', manager: [String(admin1), String(plain)] });
+    const pid = mod.store.projects()[0].id;
+    expect(auth.holders('ips', 'manager', String(pid))).toEqual([admin1]);
+    // a manager who loses the role is shown, and kept, until taken off
+    auth.revoke(admin1, 'ips', 'project-admin');
+    page = (await agent.get('/ips/admin/projects')).text;
+    expect(page).toContain(`value="${admin1}" checked/> padmin <span class="ips-small">(not an IPS Project Admin)</span>`);
+    await form(agent, `/ips/admin/projects/${pid}`, { name: 'Demo', manager: [String(admin1)] });
+    expect(auth.holders('ips', 'manager', String(pid))).toEqual([admin1]);
+    await form(agent, `/ips/admin/projects/${pid}`, { name: 'Demo' });
+    expect(auth.holders('ips', 'manager', String(pid))).toEqual([]);
+    expect((await agent.get('/ips/admin/projects')).text).toContain('(no users have the IPS Project Admin role)');
+    // the administrator gives the role on the user's page
+    expect((await agent.get(`/auth/admin/users/${plain}`)).text).toContain('IPS Project Admin');
   });
 
   test('ordinary users cannot administer', async () => {
-    mod.store.createUser('u', 'User', require('bcrypt').hashSync('password1', 4));
-    const { agent, res } = await loginAs(app, 'u', 'password1');
+    await makeUser('user1', 'password1');
+    const { agent, res } = await loginAs(app, 'user1', 'password1');
     expect(res.status).toBe(302);
     expect((await agent.get('/ips/admin/projects')).status).toBe(403);
-    expect((await agent.get('/ips/admin/users')).status).toBe(403);
+    expect((await agent.get('/auth/admin/users')).status).toBe(403);
     expect((await form(agent, '/ips/admin/projects', { code: 'x1', name: 'X' })).status).toBe(403);
   });
 
   test('managers set the token and delete documents; others cannot', async () => {
-    const bcrypt = require('bcrypt');
     const pid = mod.store.createProject('demo', 'Demo', null);
     mod.store.createProject('other', 'Other', null);
-    const uid = mod.store.createUser('mgr', 'Manager', bcrypt.hashSync('password1', 4));
-    mod.store.createUser('bystander', 'Bystander', bcrypt.hashSync('password1', 4));
-    mod.store.setProjectManagers(pid, [uid]);
+    await makeManager('mgr', 'password1', [pid]);
+    await makeUser('bystander', 'password1');
     await post(app, 'demo', ips());
     await post(app, 'demo', ips());
 
@@ -624,28 +771,29 @@ describe('logins, administration and management', () => {
     expect((await request(app).get('/ips/demo/Bundle')).body.total).toBe(1);
 
     // the administrator manages every project
-    const admin = (await loginAs(app, 'admin', 'admin-secret')).agent;
+    const admin = (await loginAs(app, 'admin', ADMIN_PASSWORD)).agent;
     expect((await admin.get('/ips/demo/settings')).status).toBe(200);
     expect((await form(admin, '/ips/demo/Bundle/2/delete')).status).toBe(302);
     expect(mod.store.count()).toBe(0);
   });
 
-  test('deleting a project deletes its documents; deleting a user drops them as a manager', async () => {
+  test('deleting a project deletes its documents and its managers; deleting a user drops them as a manager', async () => {
     const pid = mod.store.createProject('demo', 'Demo', null);
-    const uid = mod.store.createUser('mgr', 'Manager', 'x');
-    mod.store.setProjectManagers(pid, [uid]);
+    const uid = await makeManager('mgr', 'x', [pid]);
+    const uid2 = await makeManager('mgr2', 'x', [pid]);
     await post(app, 'demo', ips());
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
-    await form(agent, `/ips/admin/users/${uid}/delete`);
-    expect(mod.store.projects()[0].managers).toEqual([]);
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
+    await form(agent, `/auth/admin/users/${uid}/delete`);
+    expect(mod.projectsWithManagers()[0].managers.map(m => m.id)).toEqual([uid2]);
     await form(agent, `/ips/admin/projects/${pid}/delete`);
+    expect(auth.holders('ips', 'manager', String(pid))).toEqual([]);
     expect(mod.store.projects()).toEqual([]);
     expect(mod.store.count()).toBe(0);
     expect(mod.store.db.prepare('SELECT COUNT(*) AS n FROM ips_index').get().n).toBe(0);
   });
 
   test('form posts need a CSRF token once logged in', async () => {
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     const res = await agent.post('/ips/admin/projects').type('form').send({ code: 'demo', name: 'Demo' });
     expect(res.status).toBe(403);
     expect(res.text).toContain('did not come from this site');
@@ -753,6 +901,7 @@ describe('hardening', () => {
     mod.log = { info: (m) => logged.push(m), warn() {}, error() {}, debug() {} };
     const spy = jest.spyOn(require('bcrypt'), 'compare');
     try {
+      auth.log = { info: (m) => logged.push(m), warn() {}, error() {} };
       expect((await loginAs(app, 'nobody\u0007x', 'password1')).res.status).toBe(401);
       expect(spy).toHaveBeenCalledTimes(1);
       expect(logged.some(m => m.includes("failed login for 'nobody?x'"))).toBe(true);
@@ -820,7 +969,7 @@ describe('the processing queue', () => {
     await post(app, 'demo', ips());
     await mod.processQueue();
     expect(mod.store.read(1).status).toBe('processed');
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     const page = await agent.get('/ips/demo/Bundle/1').set('Accept', 'text/html');
     expect(page.text).toContain('Process again');
     expect((await form(agent, '/ips/demo/Bundle/1/requeue')).status).toBe(302);
@@ -898,7 +1047,7 @@ describe('the processing queue', () => {
     expect(page.text).toContain('No document is being processed.');
     expect(page.text).toContain('Nothing is waiting to be processed.');
     // 'queue' can't be a project's code
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     expect((await form(agent, '/ips/admin/projects', { code: 'queue', name: 'Queue' })).status).toBe(400);
   });
 
@@ -1033,7 +1182,7 @@ describe('the validation step', () => {
     // the reason is for managers, not the public
     expect(page.text).toContain("The validation step failed (the reason is shown to the project's managers).");
     expect(page.text).not.toContain('The validator is not configured');
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     const mine = await agent.get('/ips/demo/Bundle/1?view=validation').set('Accept', 'text/html');
     expect(mine.text).toContain('The validation step failed: The validator is not configured (modules.ips.validator).');
     expect(mine.text).toContain('<a class="ips-step ips-step-failed" title="validation - failed: The validator is not configured (modules.ips.validator)" href="');
@@ -1087,7 +1236,7 @@ describe('the national profiles step', () => {
     expect(mod.store.read(1)).toMatchObject({ status: 'processed', status_message: 'national profiles: none' });
     expect(mod.store.readResult(1, 'national').result).toMatchObject({ profiles: [] });
     const page = await request(app).get('/ips/demo/Bundle/1?view=national').set('Accept', 'text/html');
-    expect(page.text).toContain('<li class="active"><a href="/ips/demo/Bundle/1?view=national">National Profiles</a></li>');
+    expect(page.text).toContain('<li class="active"><a href="/ips/demo/Bundle/1?view=national">Jurisdictions</a></li>');
     expect(page.text).toContain('There were no <a href="/ips/national-profiles">national profiles</a> to validate the document against');
   });
 
@@ -1141,7 +1290,7 @@ describe('the national profiles step', () => {
     // the one that wasn't validated: why, for managers
     const xx = await request(app).get('/ips/demo/Bundle/1?view=national&np=2').set('Accept', 'text/html');
     expect(xx.text).toContain("could not be validated against this profile (the reason is shown to the project's managers)");
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     expect((await agent.get('/ips/demo/Bundle/1?view=national&np=2').set('Accept', 'text/html')).text).toContain('Package not found');
     // a profile that isn't there: the list
     expect((await request(app).get('/ips/demo/Bundle/1?view=national&np=7').set('Accept', 'text/html')).text).toContain('np=1"><code>hl7.fhir.nz.ips#2.0.0</code>');
@@ -1506,7 +1655,7 @@ describe('the terminology step', () => {
 
   test('the translate step adds the translations of concepts that fail the check, before validation, and the check then passes', async () => {
     mod.steps = STEPS.filter(s => s.name === 'translate' || s.name === 'terminology');
-    expect(STEPS.map(s => s.name)).toEqual(['nationality', 'analysis', 'translate', 'narrative', 'validation', 'national', 'terminology', 'profiles', 'ai', 'reports']);
+    expect(STEPS.map(s => s.name)).toEqual(['signatures', 'nationality', 'analysis', 'translate', 'narrative', 'validation', 'national', 'terminology', 'profiles', 'ai', 'reports']);
     await post(app, 'demo', withCondition({ coding: [{ system: 'http://loinc.org', code: 'LA-mod', display: 'Moderate' }] }));
     await mod.processQueue();
     const row = mod.store.read(1);
@@ -1873,7 +2022,7 @@ describe('the AI assessment step', () => {
     expect(r.cost).toBeCloseTo(0.0004, 8);
     expect(r.bytesSent).toBeGreaterThan(1000);
     const page = await aiView(2);
-    expect(page).toContain('<li class="active"><a href="/ips/demo/Bundle/2?view=ai">AI Assessment</a></li>');
+    expect(page).toContain('<li class="active"><a href="/ips/demo/Bundle/2?view=ai">AI Check</a></li>');
     expect(page).toContain("by server-model-2026 (openai, the server's account), without the narrative");
     expect(page).toContain('100 tokens in, 20 out ($0.0004)');
     expect(page).toContain('<span class="ips-badge ips-grade" style="background-color: #1e7e34">Grade A</span> Consistent (');
@@ -1895,7 +2044,7 @@ describe('the AI assessment step', () => {
     expect(mod.store.aiCallsSince(1, 0)).toBe(3);
     // the usage, on the settings page
     expect(mod.store.aiUsage(1, 0)).toEqual({ calls: 3, input: 300, output: 60, cost: expect.closeTo(0.0012, 8), costed: 3 });
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     const settings = await agent.get('/ips/demo/settings').set('Accept', 'text/html');
     expect(settings.text).toContain('<tr><td>Today</td><td>3</td><td>300</td><td>60</td><td>$0.0012</td></tr>');
     expect(settings.text).toContain('<tr><td>All time</td><td>3</td><td>300</td><td>60</td><td>$0.0012</td></tr>');
@@ -1934,10 +2083,10 @@ describe('the AI assessment step', () => {
     await mod.processQueue();
     expect(mod.store.readResult(4, 'ai').result.cost).toBe(0.0042);
     expect(mod.store.aiUsage(1, 0)).toMatchObject({ calls: 4, costed: 1, cost: 0.0042 });
-    const { agent: mgr } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent: mgr } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     expect((await mgr.get('/ips/demo/settings').set('Accept', 'text/html')).text).toContain('<td>$0.0042 <small>(3 calls with no known cost)</small></td>');
     expect(await aiView(3)).toContain("The ai step failed (the reason is shown to the project's managers).");
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     expect((await agent.get('/ips/demo/Bundle/3?view=ai').set('Accept', 'text/html')).text).toContain('The ai step failed: The AI service (openai, boom) answered HTTP 500: kaboom.');
     // too big to send
     mod.config.ai.model = 'ok';
@@ -1953,7 +2102,7 @@ describe('the AI assessment step', () => {
   });
 
   test('a project keeps its own account, through the settings page, with the key encrypted', async () => {
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     const page = await agent.get('/ips/demo/settings').set('Accept', 'text/html');
     expect(page.text).toContain('<h3>AI assessment</h3>');
     expect(page.text).toContain('This server has a default account (server-model)');
@@ -2019,14 +2168,16 @@ describe('sharing as SHL / VHL', () => {
   let calls;
   const jose = require('jose');
   beforeEach(async () => {
-    ({ app, mod } = await makeApp({ shl: { server: '/shl', password: 'shl-secret', days: 7, viewer: 'https://viewer.example.org/#' } }));
+    ({ app, mod } = await makeApp({ shl: { server: '/shl', days: 7, viewer: 'https://viewer.example.org/#' } }));
     calls = [];
     // a fake shl module on this app
     const entries = new Map();
     app.use('/shl', express.json({ limit: '5mb' }));
-    app.post('/shl/create', (req, res) => {
+    app.post('/shl/create', async (req, res) => {
       calls.push({ create: req.body, host: req.get('host') });
-      if (req.body.password !== 'shl-secret') {
+      // as the shl module: a user with the shl "create" role, or this server itself
+      const who = await auth.principal(req);
+      if (!who || !who.has('shl', 'create')) {
         return res.status(401).json({ error: 'Unauthorized' });
       }
       const uuid = `u${entries.size + 1}`;
@@ -2055,13 +2206,64 @@ describe('sharing as SHL / VHL', () => {
   });
   afterEach(() => mod.shutdown());
 
+  test('shares a document with the patient\'s comments as its first section, when asked', async () => {
+    await post(app, 'demo', ips());
+    mod.store.savePatientComment(1, 'Not *my* allergy', 'Jane');
+    const share = (comments) => request(app).post('/ips/demo/Bundle/1/share').set('Origin', 'http://example.org').set('Host', 'example.org')
+      .set('Accept', 'application/json').type('form').send({ kind: 'shl', comments });
+    const shared = async (r) => {
+      const payload = JSON.parse(Buffer.from(r.body.text.substring(r.body.text.indexOf('shlink:/') + 8), 'base64url').toString('utf8'));
+      const jwe = Buffer.from(mod.shlEntries.get(payload.url.split('/').pop()).files[0].cnt, 'base64').toString('utf8');
+      return JSON.parse(Buffer.from((await jose.compactDecrypt(jwe, Buffer.from(payload.key, 'base64url'))).plaintext).toString('utf8'));
+    };
+    let r = await share('1');
+    expect(r.status).toBe(200);
+    const first = (await shared(r)).entry[0].resource.section[0];
+    expect(first.title).toBe('Patient\'s Comments');
+    expect(first.text).toEqual({ status: 'additional', div: '<div xmlns="http://www.w3.org/1999/xhtml"><p>Not <em>my</em> allergy</p></div>' });
+    // not asked: as stored
+    r = await share('');
+    expect(await shared(r)).toEqual(mod.store.read(1).bundle);
+    // asked, with none
+    mod.store.savePatientComment(1, '', 'Jane');
+    expect((await share('1')).status).toBe(409);
+  });
+
+  test('$document as an SHL or VHL: the QR code as a PNG, the link in headers; the shared copy is the prepared one', async () => {
+    await post(app, 'demo', ips());
+    mod.store.savePatientComment(1, 'Mine', 'Jane');
+    const png = (r) => r.buffer(true).parse((res, cb) => { const c = []; res.on('data', d => c.push(d)); res.on('end', () => cb(null, Buffer.concat(c))); });
+    let r = await png(request(app).get('/ips/demo/Bundle/1/$document?patient-notes=true&format-type=shl').set('Host', 'example.org').set('Accept', 'image/png'));
+    expect(r.status).toBe(200);
+    expect(r.headers['content-type']).toBe('image/png');
+    expect(r.body.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    const text = r.headers['x-health-link'];
+    expect(text.startsWith('https://viewer.example.org/#shlink:/')).toBe(true);
+    expect(r.headers['x-health-link-manifest']).toBe('https://example.org/shl/access/u1');
+    expect(new Date(r.headers['x-health-link-expires']).getTime()).toBeGreaterThan(Date.now());
+    const payload = JSON.parse(Buffer.from(text.substring(text.indexOf('shlink:/') + 8), 'base64url').toString('utf8'));
+    const jwe = Buffer.from(mod.shlEntries.get('u1').files[0].cnt, 'base64').toString('utf8');
+    const shared = JSON.parse(Buffer.from((await jose.compactDecrypt(jwe, Buffer.from(payload.key, 'base64url'))).plaintext).toString('utf8'));
+    expect(shared.entry[0].resource.section[0].title).toBe('Patient\'s Comments');
+    // image/png on its own is a VHL
+    expect(calls.some(c => c.sign)).toBe(false);
+    r = await png(request(app).get('/ips/demo/Bundle/1/$document').set('Host', 'example.org').set('Accept', 'image/png'));
+    expect(r.status).toBe(200);
+    expect(r.headers['content-type']).toBe('image/png');
+    expect(calls.some(c => c.sign)).toBe(true);
+    // format-type decides: a QR code whatever Accept says
+    r = await png(request(app).get('/ips/demo/Bundle/1/$document?format-type=vhl').set('Host', 'example.org').set('Accept', 'application/fhir+json'));
+    expect(r.headers['content-type']).toBe('image/png');
+    expect(r.headers['x-health-link']).toMatch(/^HC1:/);
+  });
+
   test('shares a document as an SHL: encrypted on the SHL server, the key in the link, the QR of the viewer link', async () => {
     await post(app, 'demo', ips());
     // the buttons are on the source view, under the original / modified switch
-    expect((await request(app).get('/ips/demo/Bundle/1').set('Accept', 'text/html')).text).not.toContain('Share as SHL');
+    expect((await request(app).get('/ips/demo/Bundle/1').set('Accept', 'text/html')).text).not.toContain('class="ips-inline ips-share-form"');
     const page = await request(app).get('/ips/demo/Bundle/1?view=source').set('Accept', 'text/html');
-    expect(page.text).toContain('<input type="hidden" name="source" value="original"/><input type="hidden" name="kind" value="shl"/><button type="submit" class="btn btn-default" title="A SMART Health Link to this document, as a QR code">Share as SHL</button>');
-    expect(page.text).toContain('Share as VHL</button>');
+    expect(page.text).toContain('<input type="hidden" name="source" value="original"/><input type="hidden" name="kind" value="shl"/><input type="hidden" name="signUser" value=""/><input type="hidden" name="signSystem" value=""/><input type="hidden" name="comments" value=""/><input type="hidden" name="narrative" value=""/><button type="submit" class="btn btn-default" title="A SMART Health Link to this document, as a QR code">SHL</button>');
+    expect(page.text).toContain('as a QR code">VHL</button>');
     expect(page.text).toContain('id="ips-share"');
     const r = await request(app).post('/ips/demo/Bundle/1/share').set('Origin', 'http://example.org').set('Host', 'example.org').set('Accept', 'application/json').type('form').send({ kind: 'shl' });
     expect(r.status).toBe(200);
@@ -2074,7 +2276,7 @@ describe('sharing as SHL / VHL', () => {
     const payload = JSON.parse(Buffer.from(r.body.text.substring(r.body.text.indexOf('shlink:/') + 8), 'base64url').toString('utf8'));
     expect(payload).toEqual({ url: 'https://example.org/shl/access/u1', flag: 'U', key: expect.any(String), label: 'Patient Health Document for Jane Alexandra Smith' });
     // what the server stored decrypts with that key to the document
-    expect(calls[0]).toEqual({ create: { password: 'shl-secret', days: 7, vhl: false }, host: 'example.org' });
+    expect(calls[0]).toEqual({ create: { days: 7, vhl: false }, host: 'example.org' });
     const stored = mod.shlEntries.get('u1').files;
     expect(stored).toEqual([{ cnt: expect.any(String), type: 'application/fhir+json' }]);
     const jwe = Buffer.from(stored[0].cnt, 'base64').toString('utf8');
@@ -2091,6 +2293,37 @@ describe('sharing as SHL / VHL', () => {
     expect(html.text).toContain('<textarea class="ips-share-text" readonly rows="3">https://viewer.example.org/#shlink:/');
   });
 
+  test('shares a signed copy when asked: the system signs (rate limited); with no key, not shared', async () => {
+    const signatures = require('../../ips/signatures');
+    const keystore = require('../../library/security/keystore');
+    keystore.initialize({ database: ':memory:', privateDatabase: ':memory:' }, { log: quietLog, auth });
+    auth.config.publicUrl = 'https://fhir.example.org';
+    try {
+      await post(app, 'demo', ips());
+      const share = (extra) => request(app).post('/ips/demo/Bundle/1/share').set('Origin', 'http://example.org').set('Host', 'example.org')
+        .set('Accept', 'application/json').type('form').send({ kind: 'shl', source: 'original', ...extra });
+      const none = await share({ signSystem: '1' });
+      expect(none.status).toBe(409);
+      expect(none.body.error).toMatch(/The system has no EC P-256 or EC P-384 or Ed25519 or RSA key pair/);
+      await keystore.create(auth.principalById(auth.store.userByLogin('admin').id), 'EC-P256', { system: true });
+      mod.config.signing = { systemSeconds: 0 };
+      const spy = jest.spyOn(signatures, 'sign').mockImplementation(async (bundle, signers) => ({ ...bundle, signature: { who: signers.system.url } }));
+      const ok = await share({ signSystem: '1' });
+      expect(ok.status).toBe(200);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0][1].user).toBeNull();
+      // the link is from the configuration, not the request's Host (example.org)
+      expect(spy.mock.calls[0][1].system.url).toMatch(/^https:\/\/fhir\.example\.org\/keys\/key\/SHA256%3A/);
+      expect(spy.mock.calls[0][1].system.identity).toBeNull();
+      // not signed unless asked
+      await share({ signSystem: '' });
+      expect(spy).toHaveBeenCalledTimes(1);
+      spy.mockRestore();
+    } finally {
+      keystore.shutdown();
+    }
+  });
+
   test('shares the modified copy of a document, once there is one', async () => {
     await post(app, 'demo', ips());
     const form = { kind: 'shl', source: 'modified' };
@@ -2101,13 +2334,13 @@ describe('sharing as SHL / VHL', () => {
     expect(none.body.error).toMatch(/has not been processed yet/);
     const empty = await request(app).get('/ips/demo/Bundle/1?view=source&source=modified').set('Accept', 'text/html');
     expect(empty.text).toContain('it has not been processed yet');
-    expect(empty.text).not.toContain('Share as SHL');
+    expect(empty.text).not.toContain('class="ips-inline ips-share-form"');
     const modified = structuredClone(mod.store.read(1).bundle);
     modified.id = 'modified-copy';
     mod.store.saveAnalysed(1, modified);
     const page = await request(app).get('/ips/demo/Bundle/1?view=source&source=modified').set('Accept', 'text/html');
     expect(page.text).toContain('<a href="/ips/demo/Bundle/1?view=source&amp;source=modified" class="active"');
-    expect(page.text).toContain('<input type="hidden" name="source" value="modified"/><input type="hidden" name="kind" value="shl"/><button type="submit" class="btn btn-default" title="A SMART Health Link to the modified copy of this document, as a QR code">Share as SHL</button>');
+    expect(page.text).toContain('<input type="hidden" name="source" value="modified"/><input type="hidden" name="kind" value="shl"/><input type="hidden" name="signUser" value=""/><input type="hidden" name="signSystem" value=""/><input type="hidden" name="comments" value=""/><input type="hidden" name="narrative" value=""/><button type="submit" class="btn btn-default" title="A SMART Health Link to the modified copy of this document, as a QR code">SHL</button>');
     expect(page.text).toContain('&quot;modified-copy&quot;');
     const r = await share();
     expect(r.status).toBe(200);
@@ -2125,7 +2358,7 @@ describe('sharing as SHL / VHL', () => {
     const r = await request(app).post('/ips/demo/Bundle/1/share').set('Origin', 'http://example.org').set('Host', 'example.org').set('Accept', 'application/json').type('form').send({ kind: 'vhl' });
     expect(r.status).toBe(200);
     expect(r.body.kind).toBe('vhl');
-    expect(calls[0].create).toEqual({ password: 'shl-secret', days: 7, vhl: true });
+    expect(calls[0].create).toEqual({ days: 7, vhl: true });
     const sign = calls.find(c => c.sign).sign;
     expect(sign.url.startsWith('shlink://')).toBe(true);
     const vhlPayload = JSON.parse(Buffer.from(sign.url.substring('shlink://'.length), 'base64url').toString('utf8'));
@@ -2140,11 +2373,12 @@ describe('sharing as SHL / VHL', () => {
 
   test('reports failures, and refuses cross-site posts and unknown documents', async () => {
     await post(app, 'demo', ips());
-    mod.shl.password = 'wrong';
+    // not this server: the SHL server refuses
+    auth.internalHeaders = () => ({ 'x-fhirsmith-internal': 'not-the-secret' });
     const r = await request(app).post('/ips/demo/Bundle/1/share').set('Origin', 'http://example.org').set('Host', 'example.org').set('Accept', 'application/json').type('form').send({ kind: 'shl' });
     expect(r.status).toBe(502);
     expect(r.body).toEqual({ error: 'The SHL server answered HTTP 401 to /create' });
-    mod.shl.password = 'shl-secret';
+    delete auth.internalHeaders;
     // a signing failure
     const d = ips({ patient: { name: [{ family: 'boom' }] } });
     await post(app, 'demo', d);
@@ -2157,21 +2391,34 @@ describe('sharing as SHL / VHL', () => {
     const other = await makeApp();
     other.mod.store.createProject('demo', 'Demo', null);
     await post(other.app, 'demo', ips());
-    expect((await request(other.app).get('/ips/demo/Bundle/1?view=source').set('Accept', 'text/html')).text).not.toContain('Share as SHL');
+    expect((await request(other.app).get('/ips/demo/Bundle/1?view=source').set('Accept', 'text/html')).text).not.toContain('class="ips-inline ips-share-form"');
     expect((await request(other.app).post('/ips/demo/Bundle/1/share').set('Origin', 'http://example.org').set('Host', 'example.org').set('Accept', 'application/json').type('form').send({ kind: 'shl' })).status).toBe(404);
     other.mod.shutdown();
   });
 
   test('the client checks its configuration', () => {
     const { ShlClient } = require('../../ips/share');
-    expect(() => new ShlClient({ password: 'x' })).toThrow(/server is required/);
-    expect(() => new ShlClient({ server: '/shl' })).toThrow(/password is required/);
-    expect(() => new ShlClient({ server: 'ftp://x', password: 'x' })).toThrow(/http\(s\) URL or a path/);
-    expect(() => new ShlClient({ server: '/shl', password: 'x' })).toThrow(/needs the app/);
-    const c = new ShlClient({ server: 'https://x.org/shl/', password: 'x' });
+    expect(() => new ShlClient({ token: 'x' })).toThrow(/server is required/);
+    // a server elsewhere needs a token there; this server's own doesn't
+    expect(() => new ShlClient({ server: 'https://x.org/shl/' })).toThrow(/token is required/);
+    expect(() => new ShlClient({ server: 'ftp://x', token: 'x' })).toThrow(/http\(s\) URL or a path/);
+    expect(() => new ShlClient({ server: '/shl' })).toThrow(/needs the app/);
+    const c = new ShlClient({ server: 'https://x.org/shl/', token: 'x' });
     expect(c.url).toBe('https://x.org/shl');
     expect(c.internal).toBe(false);
     expect(c.days).toBe(100);
+  });
+
+  test('a URL that is this server\'s own shl module is recognised, and so needs no token', () => {
+    const { isOwnShlServer } = require('../../ips/share');
+    const self = { hostName: 'www.example.org', publicUrl: 'https://fhir.example.org' };
+    expect(isOwnShlServer('https://www.example.org/shl', self)).toBe(true);
+    expect(isOwnShlServer('https://WWW.example.org/shl/', self)).toBe(true);
+    expect(isOwnShlServer('http://fhir.example.org/shl', self)).toBe(true);
+    expect(isOwnShlServer('https://other.example.org/shl', self)).toBe(false);
+    expect(isOwnShlServer('https://www.example.org/other/shl', self)).toBe(false);
+    expect(isOwnShlServer('/shl', self)).toBe(false);
+    expect(isOwnShlServer('https://www.example.org/shl', {})).toBe(false);
   });
 });
 
@@ -2221,7 +2468,7 @@ describe('the editor', () => {
     expect(page.text).toMatch(/<script src="\/ips\/doc-actions\.js\?v=[A-Za-z0-9_-]{12}"><\/script>/);
     expect(page.text).toContain('"urls":{"build":"/ips/compose/build","model":"/ips/compose/model","lookup":"/ips/compose/lookup","back":"/ips/demo"}');
     expect(page.text).toContain('"key":"problems"');
-    expect(page.text).toContain('"project":{"code":"demo","name":"Demo","needsToken":false},"projects":[]');
+    expect(page.text).toContain('"project":{"code":"demo","name":"Demo","needsToken":false,"login":false,"asUser":false,"blocked":null,"label":""},"projects":[]');
     expect(page.text).toContain('"model":null');
     // the test patients: documents to load
     expect(page.text).toMatch(/"testPatients":\[\{"key":"1-retired-man","name":"Retired man","url":"\/ips\/assets\/test-patients\/1-retired-man\.json\?v=[A-Za-z0-9_-]{12}"\}/);
@@ -2232,7 +2479,7 @@ describe('the editor', () => {
     // without a project: the user picks the project to submit to
     const free = await request(app).get('/ips/compose/general').set('Accept', 'text/html');
     expect(free.status).toBe(200);
-    expect(free.text).toContain('"project":null,"projects":[{"code":"demo","name":"Demo","needsToken":false}]');
+    expect(free.text).toContain('"project":null,"projects":[{"code":"demo","name":"Demo","needsToken":false,"login":false,"asUser":false,"blocked":null,"label":""}]');
     expect((await request(app).get('/ips/compose').set('Accept', 'text/html')).text).toContain('<a class="btn btn-primary" href="/ips/compose/patient">Patient IPS editor</a>');
     // without a terminology server: no lookups
     const other = await makeApp();
@@ -2425,7 +2672,7 @@ describe('the document creators: building, checking, loading, sharing and submit
     expect((await call('/ips/compose/submit', { bundle, project: 'demo' })).status).toBe(401);
     expect((await call('/ips/compose/submit', { bundle, project: 'demo', token: 'tok' })).status).toBe(201);
     const page = (await request(app).get('/ips/compose/general').set('Accept', 'text/html')).text;
-    expect(page).toContain('"projects":[{"code":"demo","name":"Demo","needsToken":true}]');
+    expect(page).toContain('"projects":[{"code":"demo","name":"Demo","needsToken":true,"login":false,"asUser":false,"blocked":null,"label":"(needs a token)"}]');
     expect((await call('/ips/compose/submit', { bundle, project: 'demo', token: 'tok' }, 'http://evil.example')).status).toBe(403);
   });
 
@@ -2465,7 +2712,7 @@ describe('the document creators: building, checking, loading, sharing and submit
     expect((await request(app).get('/ips/assets/nothing.js')).status).toBe(404);
     // for a project: submits to it
     const forProject = await request(app).get('/ips/demo/compose/patient').set('Accept', 'text/html');
-    expect(forProject.text).toContain('"project":{"code":"demo","name":"Demo","needsToken":false},"projects":[]');
+    expect(forProject.text).toContain('"project":{"code":"demo","name":"Demo","needsToken":false,"login":false,"asUser":false,"blocked":null,"label":""},"projects":[]');
   });
 });
 
@@ -2473,7 +2720,7 @@ describe('the document creators: sharing', () => {
   let app;
   let mod;
   beforeEach(async () => {
-    ({ app, mod } = await makeApp({ shl: { server: '/shl', password: 'shl-secret', days: 7 } }));
+    ({ app, mod } = await makeApp({ shl: { server: '/shl', days: 7 } }));
     app.use('/shl', express.json({ limit: '5mb' }));
     app.post('/shl/create', (req, res) => res.status(201).json({ uuid: 'u1', pword: 'pu1', link: `https://${req.get('host')}/shl/access/u1`, days: req.body.days }));
     app.post('/shl/upload', (req, res) => res.json({ msg: 'ok' }));
@@ -2512,7 +2759,7 @@ describe('national profiles', () => {
   const AU = { jurisdiction: 'AU', packageId: 'hl7.fhir.au.ips', version: '1.0.0', url: 'http://hl7.org.au/fhir/ips/StructureDefinition/au-ips-bundle' };
 
   test('the administrator adds, edits and deletes them', async () => {
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     expect((await agent.get('/ips/national-profiles').set('Accept', 'text/html')).text).toContain('There are no national profiles yet');
     expect((await form(agent, '/ips/national-profiles', AU)).status).toBe(302);
     const [np] = mod.store.nationalProfiles();
@@ -2557,7 +2804,7 @@ describe('national profiles', () => {
   });
 
   test('a national profile can say which SNOMED CT edition its IG takes for granted - or none', async () => {
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     // none: the select's empty option
     expect((await form(agent, '/ips/national-profiles', { ...AU, snomedEdition: '' })).status).toBe(302);
     const [np] = mod.store.nationalProfiles();
@@ -2606,8 +2853,7 @@ describe('national profiles', () => {
     // not logged in: off to the login page; a manager: refused
     const anon = request.agent(app);
     expect((await form(anon, '/ips/national-profiles', { ...AU, version: '2.0.0' })).status).toBe(302);
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
-    await form(agent, '/ips/admin/users', { login: 'mgr', name: 'Manager', password: 'password1' });
+    await makeUser('mgr', 'password1', { name: 'Manager' });
     const mgr = (await loginAs(app, 'mgr', 'password1')).agent;
     expect((await mgr.get('/ips/national-profiles').set('Accept', 'text/html')).text).toContain('Only the administrator can change them');
     expect((await form(mgr, '/ips/national-profiles', { ...AU, version: '2.0.0' })).status).toBe(403);
@@ -2617,7 +2863,7 @@ describe('national profiles', () => {
   });
 
   test('national-profiles is not a project code', async () => {
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
     expect((await form(agent, '/ips/admin/projects', { code: 'national-profiles', name: 'X' })).status).toBe(400);
   });
 });
@@ -2627,7 +2873,7 @@ describe('clinical profiles', () => {
   let mod;
   const L = 'http://loinc.org';
   const S = 'http://snomed.info/sct';
-  const rule = `Bundle.section('${L}', '11450-4', 1, '*').entry('${S}', '38341003').exists()`;
+  const rule = `Bundle.section('${L}', '11450-4').where(isKnown() and hasData()).entry('${S}', '38341003').exists()`;
   beforeEach(async () => {
     ({ app, mod } = await makeApp({ txServer: '/tx/r4' }));
     app.get('/tx/r4/metadata', (req, res) => res.type('application/fhir+json').send(JSON.stringify({ resourceType: 'CapabilityStatement' })));
@@ -2642,10 +2888,12 @@ describe('clinical profiles', () => {
 
   // the administrator, and the token the editor sends
   const asAdmin = async () => {
-    const { agent } = await loginAs(app, 'admin', 'admin-secret');
-    const page = await agent.get('/ips/StructureDefinition/new').set('Accept', 'text/html');
+    const { agent } = await loginAs(app, 'admin', ADMIN_PASSWORD);
+    // the list page has the New profile box, and the token its script sends
+    const page = await agent.get('/ips/StructureDefinition').set('Accept', 'text/html');
     expect(page.status).toBe(200);
-    const csrf = JSON.parse(/window\.IPS_PROFILE = (.*?);<\/script>/.exec(page.text)[1]).csrf;
+    expect(page.text).toContain('id="ips-pf-new"');
+    const csrf = /_csrf: "([^"]+)"/.exec(page.text)[1];
     const send = (url, body) => agent.post(url).set('Origin', 'http://example.org').set('Host', 'example.org').set('Accept', 'application/json').send({ ...body, _csrf: csrf });
     return { agent, send };
   };
@@ -2667,7 +2915,7 @@ describe('clinical profiles', () => {
     expect(dl.headers['content-disposition']).toBe('attachment; filename="CardiologyReferral.json"');
     // the pages: the rule as words for a shaped one, the expression for the other; no editing for a visitor
     const page = await request(app).get(`/ips/StructureDefinition/${id}`).set('Accept', 'text/html');
-    expect(page.text).toContain('<td>A problem list with hypertension</td><td>Problem List <span class="ips-small">(LOINC|11450-4)</span> [1..*]</td><td>Code is <b>SNOMED CT|38341003</b></td></tr>');
+    expect(page.text).toContain('<td>A problem list with hypertension</td><td>Problem List <span class="ips-small">(LOINC|11450-4)</span> <span class="ips-small">- must be asked/known, must have supporting entries</span></td><td>Code is <b>SNOMED CT|38341003</b></td></tr>');
     expect(page.text).toContain('<th style="width: 40%">Expectation</th><th>Section</th><th>Entry</th></tr>');
     expect(page.text).toContain('<code>Bundle.entry.count() &gt;= 2</code>');
     expect(page.text).toContain('<td>Hypertension is active</td><td>Conditions where Code is <b>SNOMED CT|38341003</b></td><td><code>.all(clinicalStatus.coding.code = &#39;active&#39;)</code></td></tr>');
@@ -2682,17 +2930,19 @@ describe('clinical profiles', () => {
     const listPage = await request(app).get('/ips/StructureDefinition').set('Accept', 'text/html');
     expect(listPage.text).toContain('Cardiology referral');
     expect(listPage.text).not.toContain('New profile');
-    // the administrator's editor gets the shapes
-    const editor = await agent.get(`/ips/StructureDefinition/${id}/edit`).set('Accept', 'text/html');
+    // the administrator's page gets the shapes; there is no full editor (an old link to it lands on the page)
+    expect((await agent.get(`/ips/StructureDefinition/${id}/edit`)).headers.location).toBe(`/ips/StructureDefinition/${id}`);
+    const editor = await agent.get(`/ips/StructureDefinition/${id}`).set('Accept', 'text/html');
+    expect(editor.text).not.toContain('Edit all');
     const cfg = JSON.parse(/window\.IPS_PROFILE = (.*?);<\/script>/.exec(editor.text)[1]);
-    expect(cfg.profile.constraints[0]).toMatchObject({ key: 'cp-1', shape: { section: { system: L, code: '11450-4', min: 1, max: '*' }, entry: { system: S, code: '38341003', min: null, max: null } } });
+    expect(cfg.profile.constraints[0]).toMatchObject({ key: 'cp-1', shape: { section: { system: L, code: '11450-4', checks: ['isKnown', 'hasData'] }, entry: { system: S, code: '38341003', min: null, max: null } } });
     expect(cfg.profile.constraints[1].shape).toBeNull();
     expect(cfg.profile.constraints[1].rshape).toBeNull();
     expect(cfg.profile.constraints[2].rshape).toEqual({ type: 'Condition', system: S, code: '38341003', rest: ".all(clinicalStatus.coding.code = 'active')" });
     expect(cfg.parts.map(p => p[0])).toEqual(['section', 'resource', 'other']);
     expect(cfg.resourceTypes).toContain('Condition');
     expect(cfg.sections[0]).toEqual({ code: '11450-4', title: 'Problem List' });
-    expect(cfg.urls).toEqual({ save: `/ips/StructureDefinition/${id}`, lookup: '/ips/lookup', lookupVs: '/ips/lookup-vs', back: `/ips/StructureDefinition/${id}` });
+    expect(cfg.urls).toEqual({ constraint: `/ips/StructureDefinition/${id}/constraint`, guide: `/ips/StructureDefinition/${id}/guide`, lookup: '/ips/lookup', lookupVs: '/ips/lookup-vs' });
     // an edit keeps the url and the kept keys
     const saved = await send(`/ips/StructureDefinition/${id}`, { title: 'Cardiology referral v2', constraints: [{ key: 'cp-2', human: 'At least two sections', expression: 'Bundle.entry.count() >= 2' }, { human: 'Medications', expression: `Bundle.section('${L}', '10160-0', 1, 1).exists()` }] });
     expect(saved.status).toBe(200);
@@ -2728,32 +2978,71 @@ describe('clinical profiles', () => {
     expect((await request(app).get('/ips/StructureDefinition/profile-nothere')).status).toBe(404);
   });
 
+  test('a profile\'s description: edited by the administrator as markdown, shown as HTML, kept through edits, downloads and uploads', async () => {
+    const { agent, send } = await asAdmin();
+    const made = await send('/ips/StructureDefinition', { title: 'Described', constraints: [{ human: 'Two entries', expression: 'Bundle.entry.count() >= 2' }] });
+    const id = made.body.id;
+    // none yet: the administrator is offered the editor, a visitor sees nothing
+    expect((await agent.get(`/ips/StructureDefinition/${id}`).set('Accept', 'text/html')).text).toContain('This profile has no description: write one');
+    let visit = await request(app).get(`/ips/StructureDefinition/${id}`).set('Accept', 'text/html');
+    expect(visit.text).not.toContain('ips-pf-description');
+    expect(visit.text).not.toContain('pf-desc-text');
+    const md = 'For **medical tourism**.\n\nFrom the [IPS use cases](https://example.org/uc).';
+    expect((await form(agent, `/ips/StructureDefinition/${id}/description`, { description: md })).status).toBe(302);
+    expect(mod.store.profile(id.substring(8)).description).toBe(md);
+    visit = await request(app).get(`/ips/StructureDefinition/${id}`).set('Accept', 'text/html');
+    expect(visit.text).toContain('<div class="ips-patient-comment ips-pf-description"><p>For <strong>medical tourism</strong>.</p>\n<p>From the <a href="https://example.org/uc">IPS use cases</a>.</p>\n</div>');
+    expect(visit.text).not.toContain('Edit the description');
+    expect((await agent.get(`/ips/StructureDefinition/${id}`).set('Accept', 'text/html')).text).toContain('Edit the description');
+    // HTML is refused, and nothing changes
+    expect((await form(agent, `/ips/StructureDefinition/${id}/description`, { description: 'Bad <script>alert(1)</script>' })).status).toBe(400);
+    expect(mod.store.profile(id.substring(8)).description).toBe(md);
+    // a visitor can't change it
+    expect((await request(app).post(`/ips/StructureDefinition/${id}/description`).type('form').send({ description: 'x' })).status).not.toBe(302);
+    expect(mod.store.profile(id.substring(8)).description).toBe(md);
+    // kept when rules change, a rename, and a save without a description
+    await send(`/ips/StructureDefinition/${id}/constraint`, { human: 'Three', expression: 'Bundle.entry.count() >= 3' });
+    await form(agent, `/ips/StructureDefinition/${id}/title`, { title: 'Described v2' });
+    await send(`/ips/StructureDefinition/${id}`, { title: 'Described v3', constraints: [] });
+    expect(mod.store.profile(id.substring(8)).description).toBe(md);
+    // downloaded, and uploaded again
+    const dl = await request(app).get(`/ips/StructureDefinition/${id}?download=1`);
+    expect(JSON.parse(dl.text).description).toBe(md);
+    const up = await send('/ips/StructureDefinition', { upload: JSON.parse(dl.text) });
+    expect(up.status).toBe(201);
+    expect(mod.store.profile(up.body.id.substring(8)).description).toBe(md);
+    expect((await send('/ips/StructureDefinition', { upload: { ...JSON.parse(dl.text), description: 'a <b>b</b>' } })).status).toBe(422);
+    // saved empty: gone
+    await form(agent, `/ips/StructureDefinition/${id}/description`, { description: '' });
+    expect(mod.store.profile(id.substring(8))).not.toHaveProperty('description');
+  });
+
   test('the administrator adds, edits and deletes a rule at a time, on the profile\'s page', async () => {
     const { agent, send } = await asAdmin();
     const vs = 'http://example.org/ValueSet/heart';
-    const made = await send('/ips/StructureDefinition', { title: 'Rows', constraints: [{ human: 'Problems', expression: `Bundle.section('${L}', '11450-4', 1, 1).exists()` }, { human: 'Two entries', expression: 'Bundle.entry.count() >= 2' }] });
+    const made = await send('/ips/StructureDefinition', { title: 'Rows', constraints: [{ human: 'Problems', expression: `Bundle.section('${L}', '11450-4').isKnown()` }, { human: 'Two entries', expression: 'Bundle.entry.count() >= 2' }] });
     const id = made.body.id;
     const at = `/ips/StructureDefinition/${id}`;
     // the same page as a visitor's, with the rows' actions and the script
     const page = await agent.get(at).set('Accept', 'text/html');
-    expect(page.text).toContain('<td>Problems</td><td>Problem List <span class="ips-small">(LOINC|11450-4)</span></td><td></td><td class="ips-pf-actions">');
+    expect(page.text).toContain('<td>Problems</td><td>Problem List <span class="ips-small">(LOINC|11450-4)</span> <span class="ips-small">- must be asked/known</span></td><td></td><td class="ips-pf-actions">');
     expect(page.text).toContain(`action="${at}/constraint/cp-1/delete"`);
     expect(page.text).toContain('<button type="button" class="btn btn-default ips-pf-add" data-part="resource">');
     const cfg = JSON.parse(/window\.IPS_PROFILE = (.*?);<\/script>/.exec(page.text)[1]);
     expect(cfg.mode).toBe('rows');
     expect(page.text).toMatch(/<script src="\/ips\/profile-editor\.js\?v=[A-Za-z0-9_-]{12}"><\/script>/);
     expect(cfg.urls.constraint).toBe(`${at}/constraint`);
-    expect(cfg.profile.constraints[0]).toMatchObject({ key: 'cp-1', shape: { section: { system: L, code: '11450-4', min: 1, max: 1 }, entry: null } });
+    expect(cfg.profile.constraints[0]).toMatchObject({ key: 'cp-1', shape: { section: { system: L, code: '11450-4', checks: ['isKnown'] }, entry: null } });
     const visitor = await request(app).get(at).set('Accept', 'text/html');
     expect(visitor.text).not.toContain('IPS_PROFILE');
     expect(visitor.text).not.toContain('class="ips-pf-actions"');
-    expect(visitor.text).toContain('<td>Problems</td><td>Problem List <span class="ips-small">(LOINC|11450-4)</span></td><td></td></tr>');
+    expect(visitor.text).toContain('<td>Problems</td><td>Problem List <span class="ips-small">(LOINC|11450-4)</span> <span class="ips-small">- must be asked/known</span></td><td></td></tr>');
     // add: a new key, at the end
-    const added = await send(`${at}/constraint`, { human: 'Heart things', expression: `Bundle.section('http://example.org/cs', 'x1', 0, 2).entryIn('${vs}', 1, '*').exists()` });
+    const added = await send(`${at}/constraint`, { human: 'Heart things', expression: `Bundle.section('http://example.org/cs', 'x1').where(sameSubject()).entryIn('${vs}', 1, '*').exists()` });
     expect(added.status).toBe(201);
     expect(added.body.key).toBe('cp-3');
     const shown = await request(app).get(at).set('Accept', 'text/html');
-    expect(shown.text).toContain(`<td>Heart things</td><td>http://example.org/cs|x1 [0..2]</td><td>Code is in <b>${vs}</b> [1..*]</td></tr>`);
+    expect(shown.text).toContain(`<td>Heart things</td><td>http://example.org/cs|x1 <span class="ips-small">- about the same Patient</span></td><td>Code is in <b>${vs}</b> [1..*]</td></tr>`);
     // edit: the key stays, the others are as they were
     const edited = await send(`${at}/constraint/cp-1`, { human: 'Problems, with a SNOMED one', expression: `Bundle.section('${L}', '11450-4').entry('${S}', '38341003', 1, 1).exists()` });
     expect(edited.status).toBe(200);
@@ -2776,11 +3065,49 @@ describe('clinical profiles', () => {
     expect((await send(`${at}/constraint`, { human: 'Any', expression: 'true' })).body.key).toBe('cp-4');
     // only the administrator
     expect((await request(app).post(`${at}/constraint`).send({ human: 'x', expression: 'true' })).status).toBe(403);
-    mod.store.createUser('jo', 'Jo', await require('bcrypt').hash('jo-secret', 4));
+    await makeUser('jo', 'jo-secret', { name: 'Jo' });
     const jo = (await loginAs(app, 'jo', 'jo-secret')).agent;
     const joPage = await jo.get(at).set('Accept', 'text/html');
     expect(joPage.text).not.toContain('class="ips-pf-actions"');
     expect((await form(jo, `${at}/constraint/cp-1/delete`)).status).toBe(403);
+  });
+
+  test('the codes the rules name are shown with their displays, from the terminology server', async () => {
+    const asked = [];
+    const DISPLAYS = { [`${S}|38341003`]: 'Hypertensive disorder', [`${L}|8480-6`]: 'Systolic blood pressure', 'http://terminology.hl7.org/CodeSystem/condition-category|problem-list-item': 'Problem List Item' };
+    mod.tx = { get: async (path) => {
+      asked.push(path);
+      const q = new URLSearchParams(path.split('?')[1]);
+      const display = DISPLAYS[`${q.get('system')}|${q.get('code')}`];
+      return display ? { status: 200, resource: { resourceType: 'Parameters', parameter: [{ name: 'display', valueString: display }] } }
+        : { status: 404, resource: { resourceType: 'OperationOutcome' } };
+    } };
+    mod.txCache = new Map();
+    const rule = (key, human, expression) => ({ key, human, expression });
+    const sd = profiles.build({ id: 'abcdef012346', url: 'http://example.org/ips/StructureDefinition/profile-abcdef012346', title: 'Displays', constraints: [
+      rule('cp-1', 'Problems', `Bundle.section('${L}', '11450-4').entry('${S}', '38341003').exists()`),
+      rule('cp-2', 'A problem', `Bundle.resources('${S}', '38341003', 'Condition').category.hasCoding('http://terminology.hl7.org/CodeSystem/condition-category', 'problem-list-item')`),
+      rule('cp-3', 'Counted', `Bundle.resources('${L}', '8480-6', 'Observation').count() = 1`),
+      rule('cp-4', 'Unknown', `Bundle.resources('${S}', '999999', 'Condition').exists()`)] });
+    mod.store.saveProfile('abcdef012346', sd);
+    const page = await request(app).get('/ips/StructureDefinition/profile-abcdef012346').set('Accept', 'text/html');
+    expect(page.status).toBe(200);
+    const row = (human, set, rule) => `<td>${human}</td><td>${set}</td><td>${rule}</td></tr>`;
+    expect(page.text).toMatch(/<td>Problems<\/td><td>[^]*?<\/td><td>Code is <b>SNOMED CT\|38341003<\/b> <span class="ips-small">Hypertensive disorder<\/span><\/td><\/tr>/);
+    expect(page.text).toContain(row('A problem', 'Conditions where Code is <b>SNOMED CT|38341003</b> <span class="ips-small">Hypertensive disorder</span>', 'Has category <b>condition-category|problem-list-item</b> <span class="ips-small">Problem List Item</span>'));
+    expect(page.text).toContain(row('Counted', 'Observations where Code is <b>LOINC|8480-6</b> <span class="ips-small">Systolic blood pressure</span>', '<code>.count() = 1</code>'));
+    // a code the server doesn't know: just the code
+    expect(page.text).toContain(row('Unknown', 'Conditions where Code is <b>SNOMED CT|999999</b>', 'Must be present somewhere'));
+    // each code once, and from the cache the next time
+    expect(asked.length).toBe(4);
+    await request(app).get('/ips/StructureDefinition/profile-abcdef012346').set('Accept', 'text/html');
+    expect(asked.length).toBe(4);
+    // a server that is down: the page, without the displays
+    mod.txCache = new Map();
+    mod.tx = { get: async () => { throw new Error('down'); }, log: { error: () => {} } };
+    const down = await request(app).get('/ips/StructureDefinition/profile-abcdef012346').set('Accept', 'text/html');
+    expect(down.status).toBe(200);
+    expect(down.text).toContain(row('Counted', 'Observations where Code is <b>LOINC|8480-6</b>', '<code>.count() = 1</code>'));
   });
 
   test('a rule about resources is shown as its resource set and, for the known tails, the rule in words', async () => {
@@ -2856,14 +3183,142 @@ describe('clinical profiles', () => {
     }
   });
 
+  test('guided input: the administrator adds, edits, moves and deletes a guide at a time; the page groups them by section', async () => {
+    const { agent, send } = await asAdmin();
+    // a new profile is just a title
+    const made = await send('/ips/StructureDefinition', { title: 'Guided', constraints: [] });
+    expect(made.status).toBe(201);
+    const at = made.body.url;
+    const id = made.body.id.substring('profile-'.length);
+    const problems = { section: { system: L, code: '11450-4' }, questions: [{ text: 'Any problems?', type: 'boolean' }], resource: 'Condition:problem', code: { system: S, code: '38341003', display: 'Hypertension' } };
+    const vitals = { section: { system: L, code: '8716-3' }, questions: [{ text: 'Weighed?', type: 'boolean' }, { text: 'Weight', type: 'quantity', units: [{ system: 'http://unitsofmeasure.org', code: 'kg' }], definition: 'Observation.value[x]' }],
+      resource: 'Observation:vitals', code: { system: L, code: '29463-7' } };
+    const story = { section: { system: L, code: '81338-6' }, questions: [{ text: 'In your own words', type: 'display' }] };
+    for (const g of [vitals, problems, story]) {
+      expect((await send(`${at}/guide`, { guide: g })).status).toBe(201);
+    }
+    // a second for problems: added at the end of the profile, shown with the other problems guide
+    const more = { section: { system: L, code: '11450-4' }, resource: 'Condition:problem', code: { system: S, code: '44054006', display: 'Diabetes' },
+      questions: [{ text: 'Diabetes?', type: 'boolean' }, { text: 'Since when?', type: 'date', definition: 'Condition.onset[x]' },
+        { text: 'How bad?', type: 'choice', answers: [{ system: S, code: '24484000', display: 'Severe' }, { system: S, code: '6736007', display: 'Moderate' }] }] };
+    expect((await send(`${at}/guide`, { guide: more })).body).toEqual({ index: 3 });
+    // the guide by itself is checked first
+    const bad = await send(`${at}/guide`, { guide: { section: { system: L, code: '1' }, questions: [] } });
+    expect(bad.status).toBe(422);
+    expect(bad.body.problems).toEqual(['The guide has no questions']);
+    expect((await send(`${at}/guide/9`, { guide: story })).status).toBe(404);
+
+    let sd = mod.store.profile(id);
+    expect(sd.contained[0].item.map(i => i.text)).toEqual(['Weighed?', 'Weight', 'Any problems?', 'In your own words', 'Diabetes?', 'Since when?', 'How bad?']);
+    expect(sd.extension.length).toBe(4);
+    // the page: grouped by section, in the IPS order - Patient Story, Problems (both), Vital Signs
+    let page = await agent.get(at).set('Accept', 'text/html');
+    const table = page.text.substring(page.text.indexOf('id="guided-input"'));
+    const order = ['Patient Story', 'Problem List', 'Vital Signs'].map(t => table.indexOf(`<td rowspan`, table.indexOf(t) - 40) >= 0 ? table.indexOf(t) : -1);
+    expect(order.every(i => i > 0) && order[0] < order[1] && order[1] < order[2]).toBe(true);
+    expect(table).toContain('<td rowspan="2">Problem List <span class="ips-small">(LOINC|11450-4)</span></td>');
+    expect(table).toContain('<li>How bad? <span class="ips-small">(choice: Severe, Moderate)</span></li>');
+    expect(table).toContain('<li>Weight <span class="ips-small">(quantity, in kg)</span></li>');
+    expect(table).toContain('<td>Condition (problem)</td><td>SNOMED CT|38341003 <span class="ips-small">Hypertension</span></td>');
+    // the problems guides: the first can move down only, the second up only
+    expect(table).toContain(`action="${at}/guide/1/move"`);
+    expect(table.match(new RegExp(`action="${at}/guide/1/move"`, 'g')).length).toBe(1);
+    const cfg = JSON.parse(/window\.IPS_PROFILE = (.*?);<\/script>/.exec(page.text)[1]);
+    expect(cfg.profile.guides.length).toBe(4);
+    expect(cfg.questionTypes).toEqual(['display', 'boolean', 'quantity', 'date', 'choice']);
+    expect(cfg.guideResources.map(r => r.code)).toEqual(['Condition:problem', 'Condition:diagnosis', 'Observation:vitals', 'MedicationStatement', 'AllergyIntolerance']);
+
+    // edit: the questions it keeps keep their linkIds
+    const before = cfg.profile.guides[3].questions.map(q => q.linkId);
+    const qs = cfg.profile.guides[3].questions;
+    const edited = { ...cfg.profile.guides[3], questions: [qs[0], qs[2], qs[1], { text: 'Anything else?', type: 'boolean' }] };
+    expect((await send(`${at}/guide/3`, { guide: edited })).status).toBe(200);
+    sd = mod.store.profile(id);
+    const after = profiles.guidesOf(sd)[3].questions.map(q => q.linkId);
+    expect(after.slice(0, 3)).toEqual([before[0], before[2], before[1]]);
+    expect(before).not.toContain(after[3]);
+    // move: within the section - guide 3 (problems) up past guide 1 (problems), not past the others
+    expect((await form(agent, `${at}/guide/3/move`, { direction: 'up' })).status).toBe(302);
+    expect(profiles.guidesOf(mod.store.profile(id)).map(g => g.questions[0].text)).toEqual(['Weighed?', 'Diabetes?', 'In your own words', 'Any problems?']);
+    await form(agent, `${at}/guide/1/move`, { direction: 'up' });
+    expect(profiles.guidesOf(mod.store.profile(id)).map(g => g.questions[0].text)).toEqual(['Weighed?', 'Diabetes?', 'In your own words', 'Any problems?']);
+    // rules and renaming leave the guided input alone
+    expect((await send(`${at}/constraint`, { human: 'Problems', expression: `Bundle.section('${L}', '11450-4').exists()` })).status).toBe(201);
+    expect((await form(agent, `${at}/title`, { title: 'Guided v2' })).status).toBe(302);
+    sd = mod.store.profile(id);
+    expect(sd).toMatchObject({ title: 'Guided v2', name: 'GuidedV2' });
+    expect(profiles.guidesOf(sd).length).toBe(4);
+    // delete: its questions go from the Questionnaire; the last one takes the Questionnaire with it
+    expect((await form(agent, `${at}/guide/0/delete`)).headers.location).toBe(`${at}#guided-input`);
+    sd = mod.store.profile(id);
+    expect(sd.contained[0].item.map(i => i.text)).not.toContain('Weight');
+    for (let n = 0; n < 3; n++) {
+      await form(agent, `${at}/guide/0/delete`);
+    }
+    sd = mod.store.profile(id);
+    expect(sd.contained).toBeUndefined();
+    expect(sd.extension).toBeUndefined();
+    expect((await form(agent, `${at}/guide/0/delete`)).status).toBe(404);
+
+    // an upload brings guided input with it; a guide naming a question that isn't there is refused
+    const withGuides = profiles.build({ id: 'aaaaaaaaaaaa', url: 'http://x/sd', title: 'Uploaded', constraints: [], guides: profiles.checkGuides([problems, story]).guides });
+    const up = await send('/ips/StructureDefinition', { upload: withGuides });
+    expect(up.status).toBe(201);
+    expect(profiles.guidesOf(mod.store.profile(up.body.id.substring(8))).map(g => g.section.code)).toEqual(['11450-4', '81338-6']);
+    withGuides.extension[0].extension.push({ url: 'question', valueId: 'qnothere' });
+    const refused = await send('/ips/StructureDefinition', { upload: withGuides });
+    expect(refused.status).toBe(422);
+    expect(refused.body.problems).toEqual(["Input guide 1 names question 'qnothere', which the Questionnaire doesn't have"]);
+
+    // only the administrator: a visitor's page has no editing, and the routes refuse others
+    const visitor = await request(app).get(`/ips/StructureDefinition/${up.body.id}`).set('Accept', 'text/html');
+    expect(visitor.text).toContain('<h4>Guided input</h4>');
+    expect(visitor.text).not.toContain('Add guided input</button>');
+    expect(visitor.text).not.toContain('/guide/0/delete');
+    expect((await request(app).post(`/ips/StructureDefinition/${up.body.id}/guide`).send({ guide: story })).status).toBe(403);
+    await makeUser('jo2', 'jo-secret', { name: 'Jo' });
+    const jo = (await loginAs(app, 'jo2', 'jo-secret')).agent;
+    expect((await form(jo, `/ips/StructureDefinition/${up.body.id}/guide/0/delete`)).status).toBe(403);
+    expect((await form(jo, `/ips/StructureDefinition/${up.body.id}/title`, { title: 'x' })).status).toBe(403);
+  });
+
+  test('the general editor follows a clinical profile (?profile=): its guidance goes to the page', async () => {
+    const { send } = await asAdmin();
+    const made = await send('/ips/StructureDefinition', { title: 'Tourism', constraints: [{ human: 'Problems', expression: `Bundle.section('${L}', '11450-4').hasData()` }],
+      guides: [{ section: { system: L, code: '11450-4' }, questions: [{ text: 'Anticoagulants?', type: 'boolean' }], resource: 'Condition:problem', code: { system: S, code: '1' } }] });
+    expect(made.status).toBe(201);
+    for (const url of [`/ips/compose/general?profile=${made.body.id}`, `/ips/compose/general?profile=${made.body.id.substring(8)}`]) {
+      const page = await request(app).get(url).set('Accept', 'text/html');
+      expect(page.status).toBe(200);
+      expect(page.text).toContain(`Following the clinical profile <a href="/ips/StructureDefinition/${made.body.id}"><b>Tourism</b></a>`);
+      const cfg = JSON.parse(/window\.IPS_EDITOR = (.*?);<\/script>/.exec(page.text)[1]);
+      expect(cfg.guidance).toMatchObject({ id: made.body.id, title: 'Tourism', url: `/ips/StructureDefinition/${made.body.id}`, sections: { [`${L}|11450-4`]: { checks: ['hasData'] } } });
+      expect(cfg.guidance.guides[0].questions[0].text).toBe('Anticoagulants?');
+    }
+    // in a project too; and the compose page lists it, after the two editors
+    mod.store.createProject('demo', 'Demo', null);
+    const choice = (await request(app).get('/ips/demo/compose').set('Accept', 'text/html')).text;
+    const at = ['href="/ips/demo/compose/general"', 'href="/ips/demo/compose/patient"', `href="/ips/demo/compose/general?profile=${made.body.id}"`].map(x => choice.indexOf(x));
+    expect(at.every(i => i > 0) && at[0] < at[1] && at[1] < at[2]).toBe(true);
+    expect(choice).toContain(`<a class="btn btn-default" href="/ips/demo/compose/general?profile=${made.body.id}">Tourism</a>`);
+    expect(choice).toContain(`following the clinical profile <a href="/ips/StructureDefinition/${made.body.id}">Tourism</a> (1 rule, 1 guided input)`);
+    expect((await request(app).get('/ips/compose').set('Accept', 'text/html')).text).toContain(`href="/ips/compose/general?profile=${made.body.id}"`);
+    expect((await request(app).get(`/ips/demo/compose/general?profile=${made.body.id}`).set('Accept', 'text/html')).text).toContain('Following the clinical profile');
+    // without one, nothing; an unknown one is 404
+    const plain = await request(app).get('/ips/compose/general').set('Accept', 'text/html');
+    expect(JSON.parse(/window\.IPS_EDITOR = (.*?);<\/script>/.exec(plain.text)[1]).guidance).toBeNull();
+    expect((await request(app).get('/ips/compose/general?profile=profile-000000000000').set('Accept', 'text/html')).status).toBe(404);
+    expect((await request(app).get('/ips/compose/general?profile=nonsense').set('Accept', 'text/html')).status).toBe(404);
+  });
+
   test('only the administrator changes them, or looks codes up', async () => {
     expect((await request(app).post('/ips/StructureDefinition').send({ title: 'x', constraints: [] })).status).toBe(403);
     const visitor = request.agent(app);
-    expect((await visitor.get('/ips/StructureDefinition/new')).status).toBe(302);
+    expect((await visitor.get('/ips/StructureDefinition').set('Accept', 'text/html')).text).not.toContain('ips-pf-new');
     expect((await visitor.get('/ips/lookup?system=http://snomed.info/sct&q=asth')).status).toBe(401);
-    mod.store.createUser('jo', 'Jo', await require('bcrypt').hash('jo-secret', 4));
+    await makeUser('jo', 'jo-secret', { name: 'Jo' });
     const { agent } = await loginAs(app, 'jo', 'jo-secret');
-    expect((await agent.get('/ips/StructureDefinition/new')).status).toBe(403);
+    expect((await agent.get('/ips/StructureDefinition').set('Accept', 'text/html')).text).not.toContain('ips-pf-new');
     expect((await agent.get('/ips/lookup?system=http://snomed.info/sct&q=asth')).status).toBe(403);
   });
 
@@ -2901,7 +3356,7 @@ describe('clinical profiles', () => {
     const page = await request(app).get(made.body.url).set('Accept', 'text/html');
     expect(page.text).toContain(`<td>Code is in <b>Conditions (IPS international exchange)</b> <span class="ips-small">(${ours})</span> [1..*]</td>`);
     expect(page.text).toContain('<td>Conditions where Code is in <b>http://hl7.org/fhir/uv/ips/ValueSet/problems-uv-ips</b></td><td>Must be present somewhere</td></tr>');
-    const editor = await agent.get(`${made.body.url}/edit`).set('Accept', 'text/html');
+    const editor = await agent.get(made.body.url).set('Accept', 'text/html');
     const cfg = JSON.parse(/window\.IPS_PROFILE = (.*?);<\/script>/.exec(editor.text)[1]);
     expect(cfg.urls.lookupVs).toBe('/ips/lookup-vs');
     expect(cfg.profile.constraints[0].shape.entry).toEqual({ valueSet: ours, min: 1, max: '*' });
@@ -3003,7 +3458,7 @@ describe('the profiles step', () => {
   });
 
   test('runs after the terminology step and before the AI step', () => {
-    expect(STEPS.map(s => s.name)).toEqual(['nationality', 'analysis', 'translate', 'narrative', 'validation', 'national', 'terminology', 'profiles', 'ai', 'reports']);
+    expect(STEPS.map(s => s.name)).toEqual(['signatures', 'nationality', 'analysis', 'translate', 'narrative', 'validation', 'national', 'terminology', 'profiles', 'ai', 'reports']);
   });
 });
 
@@ -3013,14 +3468,27 @@ describe('the module reads its own request bodies', () => {
   let mod;
   beforeEach(async () => {
     app = express();
+    setupAuth();
     mod = new IpsModule(makeStats(), quietLog);
-    await mod.initialize({ database: ':memory:', rateLimit: { max: 0 }, adminPassword: 'admin-secret', cookieSecure: false, processing: { enabled: false }, maxSize: 20000 }, app);
+    await mod.initialize({ database: ':memory:', rateLimit: { max: 0 }, cookieSecure: false, processing: { enabled: false }, maxSize: 20000 }, app);
     app.use('/ips', mod.router);
     mod.store.createProject('open', 'Open', null);
     mod.store.createProject('closed', 'Closed', null);
     mod.store.setProjectToken(mod.store.projectByCode('closed').id, 'the-token');
   });
   afterEach(() => mod.shutdown());
+
+  test('$document reads its own Parameters (POST)', async () => {
+    await request(app).post('/ips/open/Bundle').set('Content-Type', 'application/fhir+json').send(JSON.stringify(ips()));
+    const id = mod.store.list(mod.store.projectByCode('open').id)[0].id;
+    const r = await request(app).post(`/ips/open/Bundle/${id}/$document`).set('Content-Type', 'application/fhir+json')
+      .send(JSON.stringify({ resourceType: 'Parameters', parameter: [{ name: 'source', valueCode: 'original' }] }));
+    expect(r.status).toBe(200);
+    expect(r.body.resourceType).toBe('Bundle');
+    const bad = await request(app).post(`/ips/open/Bundle/${id}/$document`).set('Content-Type', 'application/fhir+json')
+      .send(JSON.stringify({ resourceType: 'Parameters', parameter: [{ name: 'source', valueCode: 'both' }] }));
+    expect(bad.status).toBe(400);
+  });
 
   test('a document arrives as fhir+json or json, no bigger than maxSize, and the token comes first', async () => {
     const r1 = await request(app).post('/ips/open/Bundle').set('Content-Type', 'application/fhir+json').send(JSON.stringify(ips()));
@@ -3070,10 +3538,10 @@ describe('the structure view', () => {
 
   test('a tree table: path, type, id, details, with the Composition at the root', () => {
     const h = render.renderStructure(doc({ date: '2026-03-01T09:30:00+10:00' }));
-    expect(h).toContain('<thead><tr><th>Path</th><th>Type</th><th>Id</th><th>Details</th></tr></thead>');
+    expect(h).toContain('<thead><tr><th>Path</th><th>Type</th><th>Id</th><th>Details</th><th>Age</th></tr></thead>');
     const r = row(h, 'Composition');
     expect(r).toContain('<img src="/assets/images/icon_document.png"');
-    expect(cells(r).slice(1)).toEqual(['Composition', 'c', 'IPS <span class="ips-tt-when">01-Mar 26 09:30 (+10:00)</span>']);
+    expect(cells(r).slice(1, 4)).toEqual(['Composition', 'c', 'IPS <span class="ips-tt-when">01-Mar 26 09:30 (+10:00)</span>']);
   });
 
   test('relative references resolve against the referring entry, and what does not resolve is external', () => {
@@ -3082,13 +3550,13 @@ describe('the structure view', () => {
         managingOrganization: { reference: 'Organization/o' } } }));
     const subject = row(h, 'subject');
     expect(subject).toContain('icon_person.png');
-    expect(cells(subject).slice(1)).toEqual(['Patient', 'p', 'Jane Smith <span class="ips-tt-when">06-May 70</span>']);
+    expect(cells(subject).slice(1, 4)).toEqual(['Patient', 'p', 'Jane Smith <span class="ips-tt-when">06-May 70</span>']);
     expect(subject).toContain('<td title="Reference: Patient/p">p</td>');
     for (const path of ['managingOrganization', 'custodian']) {
       const r = row(h, path);
       expect(r).toContain('class="ips-tt-missing"');
       expect(r).toContain('icon_external.png');
-      expect(cells(r).slice(1)).toEqual(['Organization', 'o', '<i>(not in document)</i>']);
+      expect(cells(r).slice(1, 4)).toEqual(['Organization', 'o', '<i>(not in document)</i>']);
     }
   });
 
@@ -3097,13 +3565,13 @@ describe('the structure view', () => {
       { fullUrl: 'urn:uuid:m', resource: { resourceType: 'MedicationStatement', id: 'm', medicationReference: { reference: '#med' }, effectivePeriod: { start: '2025-01-02' },
         contained: [{ resourceType: 'Medication', id: 'med', code: { text: 'Aspirin' }, manufacturer: { reference: '#org' } }, { resourceType: 'Organization', id: 'org', name: 'Acme' }] } }));
     // what a statement is comes from the Medication it refers to
-    expect(cells(row(h, 'entry[0]')).slice(1)).toEqual(['MedicationStatement', 'm', 'Aspirin <span class="ips-tt-when">02-Jan 25</span>']);
+    expect(cells(row(h, 'entry[0]')).slice(1, 4)).toEqual(['MedicationStatement', 'm', 'Aspirin <span class="ips-tt-when">02-Jan 25</span>']);
     const med = row(h, 'medicationReference');
     expect(med).toContain('icon_medication.png');
-    expect(cells(med).slice(1)).toEqual(['Medication', 'med', 'Aspirin <i>(contained)</i>']);
+    expect(cells(med).slice(1, 4)).toEqual(['Medication', 'med', 'Aspirin <i>(contained)</i>']);
     const org = row(h, 'manufacturer');
     expect(org).toContain('icon_organization.png');
-    expect(cells(org).slice(1)).toEqual(['Organization', 'org', 'Acme <i>(contained)</i>']);
+    expect(cells(org).slice(1, 4)).toEqual(['Organization', 'org', 'Acme <i>(contained)</i>']);
   });
 
   test('sections nest, and say what they refer to besides their entries', () => {
@@ -3111,7 +3579,7 @@ describe('the structure view', () => {
     const outer = row(h, 'section[0]');
     const inner = row(h, 'section[0].section[0]');
     expect(outer).toContain('icon_section.png');
-    expect(cells(outer).slice(1)).toEqual(['Section', '', '<b>Outer</b>']);
+    expect(cells(outer).slice(1, 4)).toEqual(['Section', '', '<b>Outer</b>']);
     const id = (r) => /data-tt-id="(\d+)"/.exec(r)[1];
     expect(inner).toContain(`data-tt-parent="${id(outer)}"`);
     expect(row(h, 'author[0]')).toContain(`data-tt-parent="${id(inner)}"`);
@@ -3165,6 +3633,49 @@ describe('the structure view', () => {
     expect(rows(h, 'entry[0]')[0]).toContain('icon_clinical.png');
   });
 
+  test('the age column: the document against now, sections and their entries (when recorded) against the document', () => {
+    const r = (resource) => ({ fullUrl: `urn:uuid:${resource.id}`, resource });
+    const now = Date.parse('2026-11-24T00:00:00Z');
+    const h = render.renderStructure(doc({ date: '2026-10-14T18:27:53Z', subject: { reference: 'urn:uuid:p' }, section: [
+      { title: 'Meds', entry: [{ reference: 'urn:uuid:m1' }, { reference: 'urn:uuid:m2' }] },
+      { title: 'Future', entry: [{ reference: 'urn:uuid:f' }] },
+      { title: 'Undated', entry: [{ reference: 'urn:uuid:u' }, { reference: 'urn:uuid:nowhere' }] },
+      { title: 'Outer', section: [{ title: 'Inner', entry: [{ reference: 'urn:uuid:old' }] }] }] },
+    r({ resourceType: 'Patient', id: 'p', birthDate: '1979-05-09' }),
+    r({ resourceType: 'MedicationStatement', id: 'm1', medicationCodeableConcept: { text: 'A' }, effectivePeriod: { start: '2010-01-01' }, dateAsserted: '2026-10-10' }),
+    r({ resourceType: 'MedicationStatement', id: 'm2', medicationCodeableConcept: { text: 'B' }, dateAsserted: '2026-06-01' }),
+    r({ resourceType: 'Condition', id: 'f', code: { text: 'C' }, recordedDate: '2026-10-20' }),
+    r({ resourceType: 'Condition', id: 'u', code: { text: 'D' }, onsetDateTime: '2026-10-01' }),
+    r({ resourceType: 'Condition', id: 'old', code: { text: 'E' }, recordedDate: '2020-01-01' })), now);
+    const age = (x) => rows(h, x).map(row => cells(row)[4]);
+    // the document: 5 weeks old now
+    expect(age('Composition')[0]).toContain('ips-age-mouldy');
+    expect(age('Composition')[0]).toContain('5 weeks');
+    // only sections and their entries: not what else the Composition refers to
+    expect(age('subject')[0]).toBe('');
+    // the record date, not when it happened (m1 started in 2010); the newest record in the section counts; each entry has its own
+    expect(age('section[0]')[0]).toContain('ips-age-fresh');
+    expect(age('section[0]')[0]).toContain('4 days');
+    expect(age('entry[0]')[0]).toContain('ips-age-fresh');
+    expect(age('entry[1]')[0]).toContain('ips-age-ghost');
+    // after the document: an error, for the entry and its section
+    expect(age('section[1]')[0]).toContain('ips-age-error');
+    expect(age('section[1]')[0]).toContain('after document');
+    // no record date (an onset isn't one): greyed; an entry not in the document has none
+    expect(age('section[2]')[0]).toContain('ips-age-none');
+    expect(age('entry[1]')[1]).toContain('ips-age-none');
+    // a section's age includes its subsections'
+    expect(age('section[3]')[0]).toContain('ips-age-fossil');
+    expect(age('section[3].section[0]')[0]).toContain('ips-age-fossil');
+  });
+
+  test('the age column: a document with no date', () => {
+    const h = render.renderStructure(doc({ section: [{ title: 'S', entry: [{ reference: 'urn:uuid:a' }] }] },
+      { fullUrl: 'urn:uuid:a', resource: { resourceType: 'Condition', id: 'a', recordedDate: '2020-01-01' } }));
+    expect(cells(rows(h, 'Composition')[0])[4]).toContain('no document date');
+    expect(cells(rows(h, 'section[0]')[0])[4]).toContain('ips-age-none');
+  });
+
   test('values from the document are escaped', () => {
     const h = render.renderStructure(doc({ subject: { reference: '<b>x</b>' }, section: [{ title: '<i>t</i>' }] }));
     expect(h).not.toContain('<b>x</b>');
@@ -3205,8 +3716,8 @@ describe('the nationality step', () => {
     expect(nationalityText(both)).toMatch(/^Jurisdiction unknown: the document has signs of more than one jurisdiction \(US: US Core extension is used \(us-core-race\) - AU: the Bundle claims/);
   });
 
-  test('the step runs first, and the nation shows on the list, the document banner and the analysis', async () => {
-    expect(STEPS[0].name).toBe('nationality');
+  test('the step runs second (after the signatures), and the nation shows on the list, the document banner and the analysis', async () => {
+    expect(STEPS[1].name).toBe('nationality');
     mod.steps = STEPS.filter(s => s.name === 'nationality' || s.name === 'analysis');
     await post(app, 'demo', ips({ meta: { profile: [US_PCS] } }));
     await post(app, 'demo', ips());
@@ -3300,6 +3811,13 @@ describe('the analysis step', () => {
     expect(analysisOk([{ kind: 'extension', url: 'http://example.org/x', found: false }, has], false)).toBe(false);
     expect(analysisOk([{ kind: 'modifier', url: 'http://example.org/x', found: true }, has], false)).toBe(false);
     expect(analysisOk([{ kind: 'extension', url: 'http://example.org/x', found: true }, none], true)).toBe(false);
+    // why a section is empty is not a problem (as stored before it had a kind of its own, too); the narrative still counts
+    const empty = { kind: 'empty', text: 'Empty: Not Asked' };
+    expect(analysisOk([empty, has], true)).toBe(true);
+    expect(analysisOk([{ kind: 'note', text: 'Empty: Not Asked' }, has], true)).toBe(true);
+    expect(analysisOk([empty, none], true)).toBe(false);
+    // other notes are (a section's author that isn't its container's)
+    expect(analysisOk([{ kind: 'note', text: 'The author (x) is not the Composition\'s' }, has], true)).toBe(false);
     expect(analysisOk([], false)).toBe(false);
     expect(analysisOk(undefined, false)).toBe(false);
   });
@@ -3478,7 +3996,7 @@ describe('the SHL viewer', () => {
     expect(page).toContain('<option value="locked">Locked (needs a token)</option>');
 
     const add = (data) => request(app).post(`${url}/add`).set('Origin', 'http://example.org').set('Host', 'example.org').type('form').send(data);
-    expect((await add({ doc: '0', project: 'locked' })).text).toContain('The submission token for Locked is missing or wrong');
+    expect((await add({ doc: '0', project: 'locked' })).text).toContain('Locked: The submission token is missing or wrong');
     expect((await add({ doc: '0', project: 'nope' })).status).toBe(400);
     expect((await add({ doc: '5', project: 'demo' })).status).toBe(400);
     const added = await add({ doc: '0', project: 'demo' });
@@ -3595,6 +4113,66 @@ describe("a document's page title", () => {
       delete untitled.entry[0].resource.title;
       await post(app, 'demo', untitled);
       expect(await titleOf(2)).toBe('FHIRsmith: IPS #2: Jane Alexandra Smith, 2026-03-01');
+    } finally {
+      mod.shutdown();
+    }
+  });
+});
+
+describe('patient comments', () => {
+  test('anyone can see the comment; anyone logged in can write, replace and remove it', async () => {
+    const { app, mod } = await makeApp();
+    try {
+      mod.store.createProject('demo', 'Demo', null);
+      await post(app, 'demo', ips());
+      const page = (agent) => agent.get('/ips/demo/Bundle/1?view=comments').set('Accept', 'text/html');
+
+      // not logged in: the tab and its explanation, no comment, no form, and no posting
+      let res = await page(request(app));
+      expect(res.status).toBe(200);
+      expect(res.text).toContain('Patient Comments');
+      expect(res.text).toContain('comments the patient wishes to make about the accuracy or appropriateness');
+      expect(res.text).toContain('made no comments');
+      expect(res.text).not.toContain('name="comment"');
+      expect((await request(app).post('/ips/demo/Bundle/1/comment').type('form').send({ comment: 'x' })).status).toBe(403);
+      expect(mod.store.patientComment(1)).toBeNull();
+
+      // any logged in user writes it: pure markdown, no HTML at all (block or inline); autolinks are markdown
+      await makeUser('jane', 'password1', { name: 'Jane Smith' });
+      const jane = (await loginAs(app, 'jane', 'password1')).agent;
+      expect((await page(jane)).text).toContain('name="comment"');
+      for (const bad of ['I had asthma.\n\n<script>alert(1)</script>', 'I <b>never</b> had asthma', '<!-- hidden -->', '<div>\nx\n</div>']) {
+        res = await form(jane, '/ips/demo/Bundle/1/comment', { comment: bad });
+        expect(res.status).toBe(400);
+        expect(res.text).toContain('only pure markdown is allowed');
+      }
+      expect(mod.store.patientComment(1)).toBeNull();
+      res = await form(jane, '/ips/demo/Bundle/1/comment', { comment: 'I **never** had asthma: see <https://example.org/x> and 2 < 3.\r\n' });
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toBe('/ips/demo/Bundle/1?view=comments&saved=1');
+      expect(mod.store.patientComment(1)).toMatchObject({ markdown: 'I **never** had asthma: see <https://example.org/x> and 2 < 3.\n', by: 'Jane Smith' });
+      res = await page(request(app));
+      expect(res.text).toContain('I <strong>never</strong> had asthma: see <a href="https://example.org/x">https://example.org/x</a> and 2 &lt; 3.');
+      expect(res.text).toContain('by Jane Smith');
+
+      // one per document: saving again replaces it; processing again leaves it; empty removes it
+      await form(jane, '/ips/demo/Bundle/1/comment', { comment: 'Second thoughts' });
+      expect(mod.store.patientComment(1).markdown).toBe('Second thoughts');
+      mod.store.requeue(1, mod.store.projectByCode('demo').id);
+      mod.store.clearResults(1);
+      expect(mod.store.patientComment(1).markdown).toBe('Second thoughts');
+      await form(jane, '/ips/demo/Bundle/1/comment', { comment: '   ' });
+      expect(mod.store.patientComment(1)).toBeNull();
+
+      // no such document; too long; no CSRF token
+      expect((await form(jane, '/ips/demo/Bundle/99/comment', { comment: 'x' })).status).toBe(404);
+      expect((await form(jane, '/ips/demo/Bundle/1/comment', { comment: 'x'.repeat(30001) })).status).toBe(400);
+      expect((await jane.post('/ips/demo/Bundle/1/comment').type('form').send({ comment: 'x' })).status).toBe(403);
+
+      // deleting the document deletes its comment
+      await form(jane, '/ips/demo/Bundle/1/comment', { comment: 'Kept until the document goes' });
+      mod.store.delete(1, mod.store.projectByCode('demo').id);
+      expect(mod.store.db.prepare('SELECT COUNT(*) AS n FROM patient_comments').get().n).toBe(0);
     } finally {
       mod.shutdown();
     }
@@ -3742,5 +4320,508 @@ describe('patients: matching, the Patient endpoint, $summary', () => {
     const p = cs.rest[0].resource.find(r => r.type === 'Patient');
     expect(p.interaction.map(i => i.code)).toEqual(['read', 'search-type']);
     expect(p.operation).toEqual([{ name: 'summary', definition: 'http://hl7.org/fhir/uv/ips/OperationDefinition/summary' }]);
+  });
+});
+
+describe('the signatures step', () => {
+  const signatures = require('../../ips/signatures');
+  const { KeyStoreKeyProvider } = require('../../ips/signature-keys');
+  let app;
+  let mod;
+  beforeEach(async () => {
+    ({ app, mod } = await makeApp());
+    mod.store.createProject('demo', 'Demo', null);
+    mod.steps = STEPS.filter(s => s.name === 'signatures');
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    mod.shutdown();
+  });
+
+  test('the empty implementation says so; no note for the status line; shown at the top of the analysis view', async () => {
+    await post(app, 'demo', ips());
+    expect(await mod.processQueue()).toBe(1);
+    expect(mod.store.read(1)).toMatchObject({ status: 'processed', status_message: null });
+    expect(mod.store.readResult(1, 'signatures').result.outcomes).toEqual([{ status: 'information', keyId: null, description: 'Signature checking is not implemented yet' }]);
+    const page = await request(app).get('/ips/demo/Bundle/1?view=analysis').set('Accept', 'text/html');
+    expect(page.text).toContain('<h4>Signatures</h4>');
+    expect(page.text).toContain('>Information</span> Signature checking is not implemented yet</li>');
+    expect(page.text).toContain('title="signatures - done"');
+  });
+
+  test('verify gets a copy of the document, a key provider, and when it was received; its outcomes are kept and shown', async () => {
+    const keys = { getKeyById: async () => null, getKeyByPublicKey: async () => null };
+    mod.keyProvider = keys;
+    const spy = jest.spyOn(signatures, 'verify').mockImplementation(async (bundle, provider, options) => {
+      bundle.entry = [];
+      expect(provider).toBe(keys);
+      expect(options.receivedAt).toMatch(/^\d{4}-\d\d-\d\dT/);
+      return [
+        { status: 'error', keyId: 'SHA256:abc<d>', description: 'The signature is not valid <b>' },
+        { status: 'warning', keyId: 'k2', description: 'The key is expired but the signature was valid' }
+      ];
+    });
+    await post(app, 'demo', ips());
+    await mod.processQueue();
+    expect(spy).toHaveBeenCalledTimes(1);
+    // the master document is as it was
+    expect(mod.store.read(1).bundle.entry.length).toBeGreaterThan(0);
+    const page = await request(app).get('/ips/demo/Bundle/1?view=analysis').set('Accept', 'text/html');
+    expect(page.text).toContain('>Error</span> <code>SHA256:abc&lt;d&gt;</code>: The signature is not valid &lt;b&gt;</li>');
+    expect(page.text).toContain('>Warning</span> <code>k2</code>: The key is expired but the signature was valid</li>');
+  });
+
+  test('verify gets the document without any patient notes section (they are added after signing)', async () => {
+    const spy = jest.spyOn(signatures, 'verify').mockResolvedValue([]);
+    const doc = ips();
+    doc.entry[0].resource.section.unshift({ title: 'Patient\'s Comments', code: { coding: [{ system: 'http://loinc.org', code: '51855-5' }] }, text: { status: 'additional', div: '<div xmlns="http://www.w3.org/1999/xhtml">x</div>' } });
+    await post(app, 'demo', doc);
+    await mod.processQueue();
+    expect(spy.mock.calls[0][0].entry[0].resource.section.map(x => x.title)).toEqual(['Allergies and Intolerances', 'Medication Summary']);
+    // the stored document keeps it
+    expect(mod.store.read(1).bundle.entry[0].resource.section.length).toBe(3);
+  });
+
+  test('a patient notes section becomes the patient comment, as markdown - unless there is one already', async () => {
+    jest.spyOn(signatures, 'verify').mockResolvedValue([]);
+    const notes = { title: 'Patient Notes', code: { coding: [{ system: 'http://loinc.org', code: '51855-5' }] }, text: { status: 'additional', div: '<div xmlns="http://www.w3.org/1999/xhtml"><p>The <b>asthma</b> is wrong</p></div>' } };
+    const doc = ips();
+    doc.entry[0].resource.section.push(notes);
+    await post(app, 'demo', doc);
+    await post(app, 'demo', ips());
+    await mod.processQueue();
+    expect(mod.store.patientComment(1)).toMatchObject({ markdown: 'The **asthma** is wrong', by: 'the document\'s patient notes section' });
+    expect(mod.store.patientComment(2)).toBeNull();
+    // processing again doesn't overwrite one written since
+    mod.store.savePatientComment(1, 'Edited', 'Jane');
+    mod.store.requeue(1, mod.store.projectByCode('demo').id);
+    await mod.processQueue();
+    expect(mod.store.patientComment(1).markdown).toBe('Edited');
+  });
+
+  test('a check that throws, or answers wrongly, is an error outcome, and processing goes on', async () => {
+    jest.spyOn(signatures, 'verify').mockRejectedValueOnce(new Error('canonicalization blew up'))
+      .mockResolvedValueOnce([{ status: 'fatal', description: 'x' }, { status: 'information', keyId: null, description: 'fine' }])
+      .mockResolvedValueOnce('nonsense');
+    mod.steps = [...STEPS.filter(s => s.name === 'signatures'), { name: 'after', run: async () => 'after ran' }];
+    await post(app, 'demo', ips());
+    await post(app, 'demo', ips());
+    await post(app, 'demo', ips());
+    await mod.processQueue();
+    expect(mod.store.read(1)).toMatchObject({ status: 'processed', status_message: 'after ran' });
+    expect(mod.store.readResult(1, 'signatures').result.outcomes).toEqual([{ status: 'error', keyId: null, description: 'The signature check failed: canonicalization blew up' }]);
+    const two = mod.store.readResult(2, 'signatures').result.outcomes;
+    expect(two[0]).toMatchObject({ status: 'error', description: expect.stringContaining('not of the right form') });
+    expect(two[1]).toEqual({ status: 'information', keyId: null, description: 'fine' });
+    expect(mod.store.readResult(3, 'signatures').result.outcomes[0].description).toBe('The signature check did not return a list of outcomes');
+  });
+
+  test('the key store\'s key provider: by id, and by public key; nothing when the key store is off', async () => {
+    const crypto = require('crypto');
+    const keystore = require('../../library/security/keystore');
+    keystore.shutdown();
+    const off = new KeyStoreKeyProvider();
+    expect(await off.getKeyById('anything')).toBeNull();
+    keystore.initialize({ database: ':memory:', privateDatabase: ':memory:' }, { log: quietLog, auth });
+    try {
+      const owner = auth.principalById(await makeUser('signer', null, { name: 'Sam Signer' }));
+      const made = await keystore.create(owner, 'EC-P256');
+      const { publicKey } = crypto.generateKeyPairSync('ed25519');
+      const [uploaded] = keystore.upload(owner, publicKey.export({ type: 'spki', format: 'pem' }), { kid: 'sam-ed' });
+      keystore.revoke(owner, uploaded.id, { reason: 'lost', expires: '2026-10-01T00:00:00Z' });
+      const p = new KeyStoreKeyProvider();
+      const k = await p.getKeyById(made.key_id);
+      expect(k).toMatchObject({ keyId: made.key_id, alg: 'ES256', status: 'active', expires: null, owner: 'created by User: Sam Signer', ownerKind: 'user', origin: 'created', source: 'keystore' });
+      expect(k.key.asymmetricKeyType).toBe('ec');
+      expect(k.jwk).toMatchObject({ kty: 'EC', crv: 'P-256', kid: made.key_id });
+      // a signature made with it checks out with the key as given
+      const s = keystore.sign({ owner: owner.id, purpose: 'test:ips', payload: 'abc' });
+      expect(crypto.verify('sha256', Buffer.from('abc'), { key: k.key, dsaEncoding: 'ieee-p1363' }, s.signature)).toBe(true);
+      // a key that came in a signature's certificate: found by the key itself, revoked
+      expect(await p.getKeyByPublicKey(publicKey)).toMatchObject({ keyId: 'sam-ed', status: 'revoked', expires: '2026-10-01T00:00:00.000Z', reason: 'lost', alg: 'EdDSA', owner: 'uploaded by User: Sam Signer' });
+      expect(await p.getKeyByPublicKey(crypto.generateKeyPairSync('ed25519').publicKey)).toBeNull();
+      expect(await p.getKeyById('nope')).toBeNull();
+    } finally {
+      keystore.shutdown();
+    }
+  });
+});
+
+describe('signing a document for download', () => {
+  const signatures = require('../../ips/signatures');
+  const keystore = require('../../library/security/keystore');
+  let app;
+  let mod;
+  beforeEach(async () => {
+    ({ app, mod } = await makeApp());
+    keystore.initialize({ database: ':memory:', privateDatabase: ':memory:' }, { log: quietLog, auth });
+    // signed documents link to the keys at the server's public URL
+    auth.config.publicUrl = 'https://fhir.example.org';
+    mod.store.createProject('demo', 'Demo', null);
+    await post(app, 'demo', ips());
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    keystore.shutdown();
+    mod.shutdown();
+  });
+  const signed = (agent, body, csrf) => {
+    let r = agent.post('/ips/demo/Bundle/1/signed').set('Accept', 'application/fhir+json');
+    if (csrf) {
+      r = r.set('X-CSRF-Token', csrf);
+    }
+    return r.send(body);
+  };
+
+  test('the Sign choices: you (logged in, with a key pair) and the system (with one); each disabled says why', async () => {
+    let page = await request(app).get('/ips/demo/Bundle/1?view=source').set('Accept', 'text/html');
+    expect(page.text).toContain('<span class="ips-doc-banner-label">Sign document</span>');
+    expect(page.text).toContain('<input type="checkbox" name="sign-user" disabled/> You</label> <span class="ips-small">(<a href="/auth/login?return=');
+    expect(page.text).toContain('<input type="checkbox" name="sign-system" disabled/> System</label> <span class="ips-small">(the system has no EC-P256 or EC-P384 or Ed25519 or RSA key pair)');
+    // not on the other views
+    expect((await request(app).get('/ips/demo/Bundle/1').set('Accept', 'text/html')).text).not.toContain('Sign document');
+    const admin = auth.principalById(auth.store.userByLogin('admin').id);
+    const sys = await keystore.create(admin, 'EC-P256', { system: true });
+    const { agent } = await authLogin(app, 'admin', ADMIN_PASSWORD);
+    page = await agent.get('/ips/demo/Bundle/1?view=source').set('Accept', 'text/html');
+    expect(page.text).toContain('<input type="checkbox" name="sign-user" disabled/> Administrator</label> <span class="ips-small">(you have no EC-P256 or EC-P384 or Ed25519 or RSA key pair: <a href="/keys/mine">make one</a>)');
+    expect(page.text).toContain(`<input type="checkbox" name="sign-system" data-key="${sys.key_id}"/> System</label>`);
+    const mine = await keystore.create(admin, 'Ed25519');
+    page = await agent.get('/ips/demo/Bundle/1?view=source').set('Accept', 'text/html');
+    expect(page.text).toContain(`<input type="checkbox" name="sign-user" data-key="${mine.key_id}"/> Administrator</label>`);
+    // the key store off: no Sign choices
+    keystore.shutdown();
+    page = await request(app).get('/ips/demo/Bundle/1?view=source').set('Accept', 'text/html');
+    expect(page.text).not.toContain('Sign document');
+  });
+
+  test('a signed copy: sign() gets a copy, and the signers - their public keys, private keys and permalinks; not kept', async () => {
+    const admin = auth.principalById(auth.store.userByLogin('admin').id);
+    await keystore.create(admin, 'EC-P256', { system: true });
+    const mine = await keystore.create(admin, 'RSA');
+    const spy = jest.spyOn(signatures, 'sign');
+    // anybody: the system, once in a while
+    let r = await signed(request(app), { source: 'original', system: true });
+    expect(r.status).toBe(200);
+    expect(r.body.resourceType).toBe('Bundle');
+    const [doc, signers] = spy.mock.calls[0];
+    expect(doc).toEqual(mod.store.read(1).bundle);
+    expect(signers.user).toBeNull();
+    expect(signers.system.key).toMatchObject({ status: 'active', origin: 'created', owner: 'created by System', ownerKind: 'system', alg: 'ES256' });
+    expect(signers.system.privateKey.type).toBe('private');
+    expect(signers.system.url).toMatch(/\/keys\/key\/SHA256%3A/);
+    r = await signed(request(app), { source: 'original', system: true });
+    expect(r.status).toBe(429);
+    expect(r.body.error).toMatch(/no more than once every 10 seconds/);
+    // yourself: logged in, with the CSRF token
+    expect((await signed(request(app), { source: 'original', user: true })).status).toBe(401);
+    const { agent } = await authLogin(app, 'admin', ADMIN_PASSWORD);
+    const csrf = await authCsrf(agent, '/auth/account');
+    expect((await signed(agent, { source: 'original', user: true })).status).toBe(403);
+    r = await signed(agent, { source: 'original', user: true }, csrf);
+    expect(r.status).toBe(200);
+    const [, both] = spy.mock.calls[1];
+    expect(both.system).toBeNull();
+    expect(both.user.key).toMatchObject({ keyId: mine.key_id, alg: 'RS256', owner: 'created by User: Administrator' });
+    expect(both.user.privateKey.asymmetricKeyType).toBe('rsa');
+    // signing as yourself names you
+    expect(both.user.identity).toEqual({ name: 'Administrator', login: 'admin', email: null });
+    expect(both.user.url).toBe(`https://fhir.example.org/keys/key/${encodeURIComponent(mine.key_id)}`);
+    // every load is logged
+    expect(keystore.db.db.prepare("SELECT COUNT(*) AS n FROM key_events WHERE kind = 'load' AND operation = 'ips:sign-document'").get().n).toBe(2);
+    // the modified copy: not before it is processed
+    expect((await signed(agent, { source: 'modified', user: true }, csrf)).status).toBe(409);
+    expect((await signed(agent, { source: 'original' }, csrf)).status).toBe(400);
+    // sign() refusing
+    spy.mockRejectedValueOnce(new Error('cannot canonicalize'));
+    r = await signed(agent, { source: 'original', user: true }, csrf);
+    expect(r.status).toBe(422);
+    expect(r.body.error).toBe('The document could not be signed: cannot canonicalize');
+  });
+
+  test('Include Patient Comments: only when there are some; old patient notes removed before signing, the comments added after', async () => {
+    const PN = { system: 'http://loinc.org', code: '51855-5' };
+    // a document that already has a patient notes section
+    const withNotes = ips();
+    withNotes.entry[0].resource.section.push({ title: 'Old notes', code: { coding: [PN] }, text: { status: 'generated', div: '<div xmlns="http://www.w3.org/1999/xhtml">old</div>' } });
+    await post(app, 'demo', withNotes);
+    const copy = (body) => request(app).post('/ips/demo/Bundle/2/signed').set('Accept', 'application/fhir+json').send(body);
+    // no comments: no choice, and none to include
+    let page = await request(app).get('/ips/demo/Bundle/2?view=source').set('Accept', 'text/html');
+    expect(page.text).not.toContain('Include Patient Comments');
+    expect((await copy({ source: 'original', comments: true })).status).toBe(409);
+    mod.store.savePatientComment(2, 'That is **not** my diagnosis', 'Jane');
+    page = await request(app).get('/ips/demo/Bundle/2?view=source').set('Accept', 'text/html');
+    expect(page.text).toContain('<input type="checkbox" name="include-comments"/> Include Patient Comments</label>');
+
+    // comments alone: anyone, no signing
+    const spy = jest.spyOn(signatures, 'sign');
+    let r = await copy({ source: 'original', comments: true });
+    expect(r.status).toBe(200);
+    expect(spy).not.toHaveBeenCalled();
+    let sections = r.body.entry[0].resource.section;
+    expect(sections.map(x => x.title)).toEqual(['Patient\'s Comments', 'Allergies and Intolerances', 'Medication Summary']);
+    expect(sections[0]).toEqual({
+      title: 'Patient\'s Comments', code: { coding: [PN] }, author: [{ reference: 'urn:uuid:pat-1' }],
+      text: { status: 'additional', div: '<div xmlns="http://www.w3.org/1999/xhtml"><p>That is <strong>not</strong> my diagnosis</p></div>' }
+    });
+    // the stored document is not changed
+    expect(mod.store.read(2).bundle.entry[0].resource.section.map(x => x.title)).toEqual(['Allergies and Intolerances', 'Medication Summary', 'Old notes']);
+
+    // signed too: sign() sees the document without any patient notes; the comments go in after
+    const admin = auth.principalById(auth.store.userByLogin('admin').id);
+    await keystore.create(admin, 'EC-P256', { system: true });
+    spy.mockImplementationOnce(async (d) => ({ ...d, signature: [{ data: 'SIGNED' }] }));
+    r = await copy({ source: 'original', system: true, comments: true });
+    expect(r.status).toBe(200);
+    const [given] = spy.mock.calls[0];
+    expect(given.entry[0].resource.section.map(x => x.title)).toEqual(['Allergies and Intolerances', 'Medication Summary']);
+    expect(r.body.signature).toEqual([{ data: 'SIGNED' }]);
+    sections = r.body.entry[0].resource.section;
+    expect(sections.map(x => x.title)).toEqual(['Patient\'s Comments', 'Allergies and Intolerances', 'Medication Summary']);
+  });
+
+  test('Regenerate narrative: the narrative generated as the narrative step does it, before signing, after old patient notes go; comments after that', async () => {
+    let page = await request(app).get('/ips/demo/Bundle/1?view=source').set('Accept', 'text/html');
+    expect(page.text).toContain('<input type="checkbox" name="regenerate-narrative"/> Regenerate narrative</label>');
+    const copy = (body) => request(app).post('/ips/demo/Bundle/1/signed').set('Accept', 'application/fhir+json').send(body);
+    // on its own: anyone
+    let r = await copy({ source: 'original', narrative: true });
+    expect(r.status).toBe(200);
+    const comp = r.body.entry[0].resource;
+    const stored = mod.store.read(1).bundle.entry[0].resource;
+    expect(comp.text.status).toBe('generated');
+    expect(comp.text.div).not.toEqual(stored.text.div);
+    expect(comp.section[0].text.status).toBe('generated');
+    expect(comp.section[0].text.div).toContain('Penicillin');
+    // the same narrative the narrative step makes
+    const { generateNarrative } = require('../../ips/pipeline');
+    const expected = structuredClone(mod.store.read(1).bundle);
+    await generateNarrative(expected, mod);
+    expect(r.body.entry[0].resource.text).toEqual(expected.entry[0].resource.text);
+    expect(stored.text.status).toBe('generated');
+    expect(stored.text.div).toContain('Summary for <b>Jane Smith</b>');
+
+    // with signing and comments: sign() gets the regenerated narrative; the comments are not regenerated over
+    mod.store.savePatientComment(1, 'Mine', 'Jane');
+    const admin = auth.principalById(auth.store.userByLogin('admin').id);
+    await keystore.create(admin, 'EC-P256', { system: true });
+    const spy = jest.spyOn(signatures, 'sign');
+    r = await copy({ source: 'original', narrative: true, system: true, comments: true });
+    expect(r.status).toBe(200);
+    expect(spy.mock.calls[0][0].entry[0].resource.text).toEqual(expected.entry[0].resource.text);
+    const sections = r.body.entry[0].resource.section;
+    expect(sections[0].text).toEqual({ status: 'additional', div: '<div xmlns="http://www.w3.org/1999/xhtml"><p>Mine</p></div>' });
+    expect(sections[1].text.status).toBe('generated');
+  });
+});
+
+describe('the $document operation', () => {
+  const signatures = require('../../ips/signatures');
+  const keystore = require('../../library/security/keystore');
+  const zlib = require('zlib');
+  let app;
+  let mod;
+  beforeEach(async () => {
+    ({ app, mod } = await makeApp());
+    keystore.initialize({ database: ':memory:', privateDatabase: ':memory:' }, { log: quietLog, auth });
+    auth.config.publicUrl = 'https://fhir.example.org';
+    mod.store.createProject('demo', 'Demo', null);
+    await post(app, 'demo', ips());
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    keystore.shutdown();
+    mod.shutdown();
+  });
+  const op = (query = '', accept) => {
+    const r = request(app).get(`/ips/demo/Bundle/1/$document${query}`);
+    return accept ? r.set('Accept', accept) : r;
+  };
+  // the files in a ZIP: name -> content
+  const unzip = (buf) => {
+    const files = {};
+    let i = 0;
+    while (buf.readUInt32LE(i) === 0x04034b50) {
+      const size = buf.readUInt32LE(i + 18);
+      const nameLen = buf.readUInt16LE(i + 26);
+      const extra = buf.readUInt16LE(i + 28);
+      const name = buf.subarray(i + 30, i + 30 + nameLen).toString('utf8');
+      const start = i + 30 + nameLen + extra;
+      files[name] = zlib.inflateRawSync(buf.subarray(start, start + size)).toString('utf8');
+      i = start + size;
+    }
+    return files;
+  };
+  const binary = (r) => r.buffer(true).parse((res, cb) => {
+    const chunks = [];
+    res.on('data', c => chunks.push(c));
+    res.on('end', () => cb(null, Buffer.concat(chunks)));
+  });
+
+  test('the CapabilityStatement names it, with the OperationDefinition on GitHub; the OperationDefinition is there', async () => {
+    const cs = (await request(app).get('/ips/demo/metadata')).body;
+    expect(cs.rest[0].resource[0].operation).toEqual([{ name: 'document', definition: 'https://github.com/HealthIntersections/FHIRsmith/blob/main/ips/OperationDefinition-ips-document.json' }]);
+    const od = require('../../ips/OperationDefinition-ips-document.json');
+    expect(od.url).toBe(cs.rest[0].resource[0].operation[0].definition);
+    expect(od.parameter.filter(p => p.use === 'in').map(p => p.name)).toEqual(['source', 'format-type', 'user-sign', 'system-sign', 'patient-notes', 'regenerate-narrative']);
+    // the source view says so, under its links
+    const page = await request(app).get('/ips/demo/Bundle/1?view=source').set('Accept', 'text/html');
+    expect(page.text).toContain('with the <a href="https://github.com/HealthIntersections/FHIRsmith/blob/main/ips/OperationDefinition-ips-document.json"><code>$document</code></a> operation: <code>/ips/demo/Bundle/1/$document</code>.</p>');
+  });
+
+  test('JSON by default (Accept, _format); the parameters are checked; 406 for what it does not give', async () => {
+    const stored = mod.store.read(1).bundle;
+    for (const r of [await op(), await op('', 'text/html,application/xhtml+xml,*/*;q=0.8'), await op('?_format=json'), await op('?_format=application/fhir+json'), await op('', 'application/json')]) {
+      expect(r.status).toBe(200);
+      expect(r.headers['content-type']).toMatch(/^application\/fhir\+json/);
+      expect(r.body).toEqual(stored);
+    }
+    expect((await op('?user-sign=yes')).status).toBe(400);
+    const r = await op('?colour=blue&source=both');
+    expect(r.status).toBe(400);
+    expect(r.body.issue.map(i => i.details.text)).toEqual(['$document has no parameter \'colour\' (it takes source, format-type, user-sign, system-sign, patient-notes, regenerate-narrative)', 'source is original or modified, not \'both\'']);
+    expect((await op('', 'application/fhir+xml')).status).toBe(406);
+    expect((await op('?_format=xml')).status).toBe(406);
+    // the mime types that were once going to ask for a QR code don't
+    expect((await op('', 'application/smart-health-link')).status).toBe(406);
+    expect((await op('?format-type=gif')).status).toBe(400);
+    expect((await op('?source=modified')).status).toBe(409);
+    expect((await request(app).get('/ips/demo/Bundle/9/$document')).status).toBe(404);
+    // false is false
+    expect((await op('?patient-notes=false&system-sign=false')).body).toEqual(stored);
+  });
+
+  test('user-sign: an API token (not a session), and a key pair; system-sign: throttled as on the web page', async () => {
+    const spy = jest.spyOn(signatures, 'sign');
+    let r = await op('?user-sign=true');
+    expect(r.status).toBe(401);
+    expect(r.body.issue[0].details.text).toMatch(/needs an API token/);
+    // a session isn't an API token
+    const { agent } = await authLogin(app, 'admin', ADMIN_PASSWORD);
+    expect((await agent.get('/ips/demo/Bundle/1/$document?user-sign=true')).status).toBe(401);
+    const adminId = auth.store.userByLogin('admin').id;
+    const token = tokenFor(adminId);
+    r = await op('?user-sign=true').set('Authorization', `Bearer ${token}`);
+    expect(r.status).toBe(409);
+    expect(r.body.issue[0].details.text).toMatch(/You have no .* key pair/);
+    const admin = auth.principalById(adminId);
+    await keystore.create(admin, 'Ed25519');
+    await keystore.create(admin, 'EC-P256', { system: true });
+    r = await op('?user-sign=true').set('Authorization', `Bearer ${token}`);
+    expect(r.status).toBe(200);
+    expect(spy.mock.calls[0][1].user.identity).toEqual({ name: 'Administrator', login: 'admin', email: null });
+    expect(spy.mock.calls[0][1].system).toBeNull();
+    expect((await op('?system-sign=true')).status).toBe(200);
+    expect(spy.mock.calls[1][1].system).not.toBeNull();
+    r = await op('?system-sign=true');
+    expect(r.status).toBe(429);
+    expect(r.body.issue[0].code).toBe('throttled');
+  });
+
+  test('patient-notes (nothing, silently, when there are none) and regenerate-narrative; POST with Parameters', async () => {
+    const stored = mod.store.read(1).bundle;
+    expect((await op('?patient-notes=true')).body).toEqual(stored);
+    mod.store.savePatientComment(1, 'Not *mine*', 'Jane');
+    let r = await op('?patient-notes=true&regenerate-narrative=true');
+    expect(r.status).toBe(200);
+    const comp = r.body.entry[0].resource;
+    expect(comp.section[0]).toEqual({
+      title: 'Patient\'s Comments', code: { coding: [{ system: 'http://loinc.org', code: '51855-5' }] }, author: [{ reference: 'urn:uuid:pat-1' }],
+      text: { status: 'additional', div: '<div xmlns="http://www.w3.org/1999/xhtml"><p>Not <em>mine</em></p></div>' }
+    });
+    expect(comp.text.status).toBe('generated');
+    expect(comp.text.div).not.toEqual(stored.entry[0].resource.text.div);
+    // POST: a Parameters resource
+    const p = await request(app).post('/ips/demo/Bundle/1/$document').set('Content-Type', 'application/fhir+json')
+      .send(JSON.stringify({ resourceType: 'Parameters', parameter: [{ name: 'patient-notes', valueBoolean: true }, { name: 'source', valueCode: 'original' }] }));
+    expect(p.status).toBe(200);
+    expect(JSON.parse(p.text).entry[0].resource.section[0].title).toBe('Patient\'s Comments');
+    expect((await request(app).post('/ips/demo/Bundle/1/$document').set('Content-Type', 'application/fhir+json').send('{"resourceType":"Bundle"}')).status).toBe(400);
+  });
+
+  test('a ZIP and a PDF, made on the server, with the document in them', async () => {
+    mod.store.savePatientComment(1, 'Mine', 'Jane');
+    let r = await binary(op('?patient-notes=true', 'application/zip'));
+    expect(r.status).toBe(200);
+    expect(r.headers['content-type']).toBe('application/zip');
+    expect(r.headers['content-disposition']).toBe('attachment; filename="ips-demo-1.zip"');
+    const files = unzip(r.body);
+    expect(Object.keys(files)).toEqual(['ips-demo-1.json']);
+    expect(JSON.parse(files['ips-demo-1.json']).entry[0].resource.section[0].title).toBe('Patient\'s Comments');
+    expect(unzip((await binary(op('?format-type=zip'))).body)['ips-demo-1.json']).toBe(JSON.stringify(mod.store.read(1).bundle, null, 2));
+    // format-type decides, whatever Accept says
+    r = await binary(op('?format-type=zip', 'application/pdf'));
+    expect(r.headers['content-type']).toBe('application/zip');
+    r = await binary(op('?format-type=pdf', 'application/fhir+json'));
+    expect(r.headers['content-type']).toBe('application/pdf');
+    expect((await op('?format-type=json', 'application/zip')).body.resourceType).toBe('Bundle');
+
+    r = await binary(op('', 'application/pdf'));
+    expect(r.status).toBe(200);
+    expect(r.headers['content-type']).toBe('application/pdf');
+    expect(r.headers['content-disposition']).toBe('attachment; filename="ips-demo-1.pdf"');
+    expect(r.body.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(r.body.toString('latin1')).toContain('(ips-demo-1.json)');
+    const { PDFDocument } = require('../../ips/vendor/pdf-lib.min.js');
+    expect((await PDFDocument.load(r.body)).getPageCount()).toBe(1);
+  });
+
+  test('the PDF says what the browser\'s says: title, patient, date, each section\'s narrative', async () => {
+    const { pdfContent, narrativeLines } = require('../../ips/export');
+    expect(pdfContent(mod.store.read(1).bundle)).toEqual([
+      { text: 'Patient Summary as of 1 March 2026', kind: 'h1' },
+      { text: 'Jane Alexandra Smith, born 1970-05-06, female', kind: 'b' },
+      { text: 'Date: 2026-03-01T09:30:00Z', kind: 'p' },
+      { text: 'Allergies and Intolerances', kind: 'h2' },
+      { text: 'Penicillin', kind: 'p' },
+      { text: 'Medication Summary', kind: 'h2' },
+      { text: 'No known medications', kind: 'p' }
+    ]);
+    expect(narrativeLines('<div><h3>H</h3><ul><li>a</li></ul><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table><img src="x"/></div>'))
+      .toEqual([{ text: 'H', bold: true }, { text: '• a', bold: false }, { text: 'A | B', bold: true }, { text: '1 | 2', bold: false }]);
+  });
+});
+
+describe('signing and checking: the safeguards', () => {
+  const signatures = require('../../ips/signatures');
+  const keystore = require('../../library/security/keystore');
+  let app;
+  let mod;
+  beforeEach(async () => {
+    ({ app, mod } = await makeApp());
+    keystore.initialize({ database: ':memory:', privateDatabase: ':memory:' }, { log: quietLog, auth });
+    mod.store.createProject('demo', 'Demo', null);
+    await post(app, 'demo', ips());
+    await keystore.create(auth.principalById(auth.store.userByLogin('admin').id), 'EC-P256', { system: true });
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    keystore.shutdown();
+    mod.shutdown();
+  });
+
+  test('no public URL configured: no signing (the keys\' links would come from the request\'s Host)', async () => {
+    delete auth.config.publicUrl;
+    const page = await request(app).get('/ips/demo/Bundle/1?view=source').set('Accept', 'text/html');
+    expect(page.text).not.toContain('Sign document');
+    const r = await request(app).post('/ips/demo/Bundle/1/signed').set('Host', 'evil.example.com').send({ source: 'original', system: true });
+    expect(r.status).toBe(503);
+    expect(r.body.error).toMatch(/no public URL/);
+  });
+
+  test('sign() and verify() have time limits', async () => {
+    auth.config.publicUrl = 'https://fhir.example.org';
+    mod.signTimeoutMs = 50;
+    jest.spyOn(signatures, 'sign').mockImplementation(() => new Promise(() => {}));
+    const r = await request(app).post('/ips/demo/Bundle/1/signed').send({ source: 'original', system: true });
+    expect(r.status).toBe(422);
+    expect(r.body.error).toBe('The document could not be signed: it took more than 0.05 seconds');
+    mod.verifyTimeoutMs = 50;
+    jest.spyOn(signatures, 'verify').mockImplementation(() => new Promise(() => {}));
+    mod.steps = [...STEPS.filter(s => s.name === 'signatures'), { name: 'after', run: async () => 'after ran' }];
+    await mod.processQueue();
+    expect(mod.store.read(1)).toMatchObject({ status: 'processed', status_message: 'after ran' });
+    expect(mod.store.readResult(1, 'signatures').result.outcomes).toEqual([{ status: 'error', keyId: null, description: 'The signature check failed: it took more than 0.05 seconds' }]);
   });
 });

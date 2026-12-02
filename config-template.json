@@ -1,11 +1,23 @@
 {
   // A starting point for config.json: every section, with comments (config.json may have
   // // and /* */ comments too). Every module is off: set "enabled": true on the ones you run
+
+  // The home page's module panels: the order (the modules named come first, in this order; the
+  // others after them), a module's own title or description in place of the default (plain
+  // text), and modules with no panel. Optional.
+  // "homePage": {
+  //   "order": ["tx", "rest", "packages"],
+  //   "modules": {
+  //     "tx": { "description": "Terminology services for the FHIR community" },
+  //     "testing": { "hide": true }   // no panel, but the module still runs
+  //   }
+  // },
   "server": {
     "port": 3000,
+    // Any site's scripts may call the APIs. Not "credentials": true - that lets other sites'
+    // scripts read what a logged in user sees; API clients send tokens in a header instead
     "cors": {
-      "origin": true,
-      "credentials": true
+      "origin": true
     }
     // The largest request body accepted, in MB (bigger: 413). Optional; this is the default.
     // "maxBodyMB": 50,
@@ -50,6 +62,69 @@
     "password": "<!-- password -->",
     "from": "FHIRsmith <fhirsmith@example.org>"
   },
+  // The server's one login system (library/security/auth/README.md): users, roles and API tokens for
+  // every module. People log in with a password (set from an emailed link: needs "email"
+  // above), or with GitHub or Google; software uses API tokens. Optional; these are the defaults
+  "auth": {
+    // the users, sessions, roles and tokens, in the databases folder
+    "database": "auth.db",
+    // required in production: without it a random one is used, so logins don't survive a
+    // restart, and under the launcher aren't shared between processes
+    "sessionSecret": "change-this-to-a-secure-random-string",
+    // the administrators (server wide): email addresses (an account is made for each, and
+    // the password set with Forgot password, or node server.js --password-link {email}),
+    // github:{name} for a GitHub account, and google:{email} for a Google account (each tied to
+    // the first account it matches - library/security/auth/README.md). Others can be made administrators on the users page
+    "administrators": ["admin@example.org"],
+    // where links in emails point; without it, https://{hostName}. With neither, no links that
+    // set a password are made (never from the address a request names, which can be forged)
+    "publicUrl": "https://tx.example.org",
+    // logging in with GitHub: an OAuth app (https://github.com/settings/developers) whose
+    // callback URL is {publicUrl}/auth/github/callback
+    // "github": { "clientId": "...", "clientSecret": "..." },
+    // logging in with Google: an OAuth client (Google Cloud console, a web application) whose
+    // redirect URI is {publicUrl}/auth/google/callback. Without either, passwords only
+    // "google": { "clientId": "....apps.googleusercontent.com", "clientSecret": "..." },
+    // session cookies only over HTTPS (behind a TLS proxy, make sure it sets X-Forwarded-Proto);
+    // false only to run over plain http
+    "cookieSecure": true,
+    // where Logout goes: a path on this server (e.g. "/ips" when something else is at the root)
+    "afterLogout": "/",
+    // how long a login lasts, and how long a password link works
+    "sessionHours": 24,
+    "linkMinutes": 60,
+    // failed logins (and password link requests) allowed per IP per 15 minutes
+    "loginAttemptsPerWindow": 20,
+    // requests a minute per IP that bring a login or an API token (anonymous ones aren't counted)
+    "requestsPerMinute": 1000,
+    // the expensive things need someone logged in (any account): XML from the terminology API,
+    // search results past the first page, Show all, big expansions in the web pages, a filtered
+    // XIG list past its first page (library/security/auth/README.md, "Login for expensive operations")
+    "loginForExpensive": false,
+    // with it, the most rows of an expansion someone not logged in is shown
+    "anonymousMaxRows": 1000,
+    // the terminology API needs a token from old versions of the FHIR validator and IG Publisher:
+    // true, those that don't say their version; or a version ("7.0.8"), those and any older
+    "loginForOldTools": false,
+    // ... and from any other software
+    "loginForOtherClients": false
+  },
+  // The key store (library/security/keystore/README.md): public keys anyone can see at /keys (and as a
+  // JWKS), and the key pairs the server holds for users and for itself, to sign with when a
+  // module asks. Off unless enabled; these are the defaults
+  "keystore": {
+    "enabled": false,
+    // the public keys, in the databases folder; and the private keys, in a file of their own (0600)
+    "database": "keystore.db",
+    "privateDatabase": "keystore-private.db",
+    // a user can upload this many keys, then uploadsPerDay a day; and have one key pair of each
+    // type made createsPerDay. Administrators have no limits
+    "uploadAllowance": 10,
+    "uploadsPerDay": 1,
+    "createsPerDay": 1,
+    // the size of the RSA keys the server makes (2048, 3072 or 4096)
+    "rsaBits": 3072
+  },
   // A markdown report on the server - its uptime since the last report, restarts and
   // upgrades, a paragraph from any module with something to say, and the version, logs
   // and free disk space - emailed at midnight (local time), or as soon as the server is
@@ -90,7 +165,10 @@
     "shl": {
       "enabled": false,
       "database": "shl.db",
-      "password": "<!-- Uuid -->",
+      // making, signing and validating links (/shl/create, /upload, /sign, /validate) is for users
+      // with the shl "create" role (with an API token), and the ips module. "users": "any" lets any
+      // logged in account do it too (a demo page on this site, say: it uses the login's session)
+      // "users": "any",
       "certificates": {
         "certFile": "<!-- filename -->",
         "keyFile": "<!-- filename -->",
@@ -121,10 +199,8 @@
     "xig": {
       "enabled": false,
       "autoUpdate": true,
-      // shared secret for POST /xig/update, which re-downloads the database on demand. Send
-      // it in the x-update-token header. Omit this and the endpoint is disabled entirely -
-      // the scheduled update (autoUpdate) is unaffected either way.
-      "updateToken": "change-this-to-a-secure-random-string",
+      // POST /xig/update re-downloads the database on demand: for the server's administrators,
+      // from /xig/stats or with an API token. The scheduled update (autoUpdate) is separate
       // the public address the sitemap's URLs (/xig/sitemap.xml) start with. Optional; without
       // it, the request's own address - only right behind a proxy that passes the host and scheme on
       // "baseUrl": "https://npm.fhir.org",
@@ -138,10 +214,8 @@
       // time; the crawler writes through another). 0: everything through the one. Optional; 4
       "readConnections": 4,
       "mirrorPath": "/absolute/path/to/mirror",
-      // shared secret for POST /packages/crawl, which triggers a full registry crawl on
-      // demand. Send it in the x-crawl-token header. Omit this and the endpoint is
-      // disabled entirely - the scheduled crawler below is unaffected either way.
-      "crawlToken": "change-this-to-a-secure-random-string",
+      // a crawl on demand is started by the server's administrators, logged in, on /packages/log.
+      // The scheduled crawler below is unaffected either way.
       "crawler": {
         "enabled": true,
         "schedule": "0 * * * *",
@@ -152,7 +226,7 @@
         // and each .json, for its url) - memory use is bounded by this; maxFiles: the number
         // of files in a package
         "maxDownloadMB": 250,
-        "maxUnpackedMB": 4096,
+        "maxUnpackedMB": 1536,
         "maxFileMB": 50,
         "maxFiles": 250000,
         // and on downloads: maxFeedMB, a feed (JSON or RSS; the largest, Simplifier's, is 5 MB);
@@ -181,17 +255,8 @@
         "maxItems": 50,
         "maxTotalMB": 500,
         "keepMinutes": 60
-      },
-      // /packages/npm-check: checks any registry against the npm registry protocol. On by
-      // default; the other settings are the defaults. "control": false stops the daily
-      // check against the npm registry itself.
-      "npmCheck": {
-        "enabled": true,
-        "maxConcurrentRuns": 2,
-        "runsPerWindow": 10,
-        "requestTimeout": 30000,
-        "maxDownloadMB": 50
       }
+      // (the npm registry check is the tester module's now: modules.tester.npm)
     },
     "registry": {
       "enabled": false,
@@ -210,30 +275,19 @@
       // how far back the software page reports each server's uptime, and how long scan outcomes are kept
       "uptimeWindowDays": 30,
       "uptimeRetentionDays": 90
-      // Securing the JSON API (the HTML pages stay open). Omit for an open registry. Any of the
-      // three can be configured, alone or together - see registry/documentation/security.md
+      // Securing the JSON API (the HTML pages stay open). Omit for an open registry. required:
+      // users of the server with the registry "member" role (with an API token); oidc: JWTs
+      // from an identity provider - see registry/documentation/security.md
       // "security": {
-      //   "apiToken": "one token every client sends",
-      //   "users": { "database": "registry-auth.db", "adminUsername": "admin", "adminPassword": "...", "sessionSecret": "...", "cookieSecure": true },
+      //   "required": true,
       //   "oidc": { "issuer": "https://login.microsoftonline.com/{tenant}/v2.0", "audience": "api://ecosystem.hl7.org", "requiredScope": "registry.read" }
       // }
     },
     "publisher": {
       "enabled": false,
       "database": "/absolute/path/to/publisher.db",
-      // required. Without it the publisher generates a random secret at startup, logs a
-      // warning, and logins stop working across restarts.
-      "sessionSecret": "change-this-to-a-secure-random-string",
-      // the password of the administrator, login 'admin' - set at every start, so changing it
-      // here changes it. Without it, the administrator gets a random password, which is logged
-      "adminPassword": "change-this-to-a-secure-password",
-      // session cookies are marked Secure by default, so they only travel over HTTPS.
-      // Set false only to run the publisher over plain HTTP - otherwise the browser will
-      // not send the cookie back and logins will appear to do nothing. Behind a TLS
-      // proxy, make sure it sets X-Forwarded-Proto.
-      "cookieSecure": true,
-      // failed-login attempts allowed per IP per 15 minutes (default 20)
-      "loginAttemptsPerWindow": 20,
+      // users and logins are the server's ("auth" above): its administrators manage the
+      // websites, and the publisher "queue" and "approve" roles (for a website) are given on the users page
       // per IP address per minute: task actions (create, approve, delete, retry), and reads
       // of task output, history and QA pages and files
       "taskActionsPerMinute": 30,
@@ -271,57 +325,6 @@
         }
       }
     },
-    "npmprojector": {
-      "enabled": false,
-      "fhirVersion": "r4",  // Options: "r4", "r5", "stu3", "dstu2"
-      "basePath": "/fhir",   // Default: "/npmprojector"
-      "npmPath": "./data/fhir-package",
-      "resourceTypes": null,
-      "searchParametersPath": null,
-      "debounceMs": 500
-    },
-    "token": {
-      "enabled": false,
-      "database": "/absolute/path/to/token.db",
-      "sessionSecret": "change-this-to-a-secure-random-string-for-token-sessions",
-      "oauth": {
-        "google": {
-          "clientId": "your-google-client-id",
-          "clientSecret": "your-google-client-secret",
-          "redirectUri": "http://localhost:3000/token/callback/google",
-          "scope": ["openid", "profile", "email"]
-        },
-        "facebook": {
-          "clientId": "your-facebook-app-id",
-          "clientSecret": "your-facebook-app-secret",
-          "redirectUri": "http://localhost:3000/token/callback/facebook",
-          "scope": ["email"]
-        },
-        "apple": {
-          "clientId": "your-apple-service-id",
-          "teamId": "your-apple-team-id",
-          "keyId": "your-apple-key-id",
-          "privateKey": "/path/to/apple-private-key.p8",
-          "redirectUri": "http://localhost:3000/token/callback/apple",
-          "scope": ["email", "name"]
-        },
-        "github": {
-          "clientId": "your-github-client-id",
-          "clientSecret": "your-github-client-secret",
-          "redirectUri": "http://localhost:3000/token/callback/github",
-          "scope": ["user:email"]
-        }
-      },
-      "apiKeys": {
-        "defaultAllowedRequests": 50,
-        "maxKeysPerUser": 10,
-        "keyExpiration": null
-      },
-      "rateLimit": {
-        "windowMs": 900000,
-        "max": 100
-      }
-    },
     "tx": {
       "enabled": false,
       "librarySource": "/absolute/path/to/library.yml",
@@ -341,15 +344,24 @@
       // which apply when a limit is left out or null; 0 = no limit. Logged at startup ("Limits: ...")
       // concepts one client side cache may hold; more is refused with 422 too-costly
       "cacheMaxConcepts": 250000,
+      // ... for a client logged in (an API token): never less than cacheMaxConcepts
+      "cacheMaxConceptsLoggedIn": 250000,
       // concepts an endpoint's client side caches hold between them; the least recently used
       // caches are dropped (their cache-id then gets a 404 cache-id-unknown)
       "cacheMaxTotalConcepts": 1000000,
+      // a tx-resource sent again for a cache that already has it, when the copy held has more
+      // concepts than this, is refused with 422 too-costly (CACHE_RESOURCE_RESENT)
+      "cacheResendMaxConcepts": 20000,
+      // ... and so is the operation's own valueSet or codeSystem sent again (fhir-core 7.0.9 and
+      // later send the value set by url once the cache has it; earlier versions send an $expand's every time)
+      "cacheResendPrimary": false,
+      // the biggest body (MB) a request with no client side cache (no X-Cache-Id header) may
+      // send; a bigger one is refused, 413 (UPLOAD_NEEDS_CACHE). 0 = no limit
+      "uncachedMaxBodyMB": 10,
       // concepts the filter results remembered on package value sets hold between them (a
       // resolved ECL expression, the concepts a full scan found); least recently used dropped
       "filterMemoMaxConcepts": 10000000,
-      // the password for emptying the caches on the caches page (/{path}/caches). Without it, the
-      // page lists the caches and can't empty them
-      // "adminPassword": "<!-- secret -->",
+      // (the caches page, /{path}/caches, lists the caches; the server's administrators, logged in, can empty them)
       // distinct codes, and longest code (characters), counted for usage-count; others aren't counted
       "usageTrackerMaxCodes": 1000000,
       "usageTrackerMaxCodeLength": 100,
@@ -360,6 +372,13 @@
       // - the value set can't be expanded ($expand fails with 422); false - the code is left
       // out, and the expansion says so (an expansion-issue warning). Default false
       "errorsForInvalidCodes": false,
+      // A ConceptMap element that names a value set rather than a code (element.valueSet; in a
+      // reverse $translate, element.target.valueSet): true - a code is checked against the value
+      // set, and the element applies if the code is in it; false - such elements are not used to
+      // find a match (a membership check for every such element, for every translation). Applies
+      // to $translate, and to the ConceptMap check on CodeableConcepts in $validate-code. Value
+      // sets a map translates *to* (target.valueSet, unmapped.valueSet) are always expanded. Default false
+      "conceptMapValueSetMatching": false,
       // Optional. A short code (1-16 letters and digits) naming this server instance. Every
       // cache-id the server issues then starts with "<code>.", so a proxy in front of
       // several instances can route cached requests back to the instance that holds the
@@ -408,6 +427,10 @@
       // most XML and JSON, in MB, kept per process for large resources (0: none; default 256).
       // Counted in characters: text outside Latin-1 takes two bytes each, so up to twice this
       // "xmlCacheMB": 256,
+      // how XML is written and read: "model" (the converter driven by the core
+      // StructureDefinitions, shared with the rest module), "legacy" (the classes in tx/xml) or
+      // "compare" (legacy, logging where the converter differs). Optional; this is the default
+      // "xmlConverter": "model",
       // how many connections to the LOINC database the requests share (each runs one query at
       // a time); 0: each request opens its own. Optional; this is the default
       // "loincConnections": 4,
@@ -455,19 +478,12 @@
       "enabled": false,
       // relative paths resolve under the data folder's databases directory
       "database": "testing.db",
-      // if set, every POST must carry this token in tokenHeader (a "Bearer " prefix is
-      // allowed). Leave it out and anyone can submit a report
-      // "token": "<!-- secret -->",
+      // if true, every POST must carry an API token (in tokenHeader, or as Authorization: Bearer)
+      // of a user with the testing "submit" role. Leave it out and anyone can submit a report.
+      // DELETE of a report needs a user with the "delete-reports" role; the named links pages,
+      // "edit-links". Users, logins and roles are the server's ("auth" above)
+      // "requireToken": true,
       "tokenHeader": "Authorization",
-      // DELETE of a report needs this token, in the same header. No adminToken, no deletes
-      // "adminToken": "<!-- secret -->",
-      // the web administration pages: log in as 'admin' with this password to manage users
-      // (who can edit the named links and/or delete reports). No adminPassword, no administrator
-      // "adminPassword": "<!-- secret -->",
-      // signs the login cookie; without it logins don't survive a restart
-      // "sessionSecret": "<!-- random string -->",
-      // the login cookie is HTTPS-only unless this is false (e.g. for local testing over http)
-      // "cookieSecure": true,
       // bytes
       "maxSize": 512000,
       // reports per IP address per window; max 0 turns the limit off
@@ -475,21 +491,45 @@
       // delete reports received more than this many days ago. Leave it out to keep everything
       // , "retentionDays": 365
     },
+    // runs the FHIRsmith RESTful API tests against a FHIR server anyone logged in names, at
+    // /tester. See tester/README.md
+    "tester": {
+      "enabled": false,
+      // relative paths resolve under the data folder's databases directory
+      "database": "tester.db",
+      // servers on private addresses (localhost, 10.x...) too: only for a server that isn't public
+      "allowPrivateAddresses": false,
+      // how long runs are kept (days), and their step details (each test's requests and responses)
+      "keepDays": 183,
+      "detailDays": 30,
+      // the npm registry checks (/tester?kind=npm): on by default; these are the defaults.
+      // "control": false stops the daily check of the checks against the npm registry itself
+      "npm": {
+        "enabled": true,
+        "requestTimeout": 30000,
+        "maxDownloadMB": 50
+      },
+      // the terminology tests (/tester?kind=tx), run through the FHIR validator: on when there's
+      // Java to run it in; these are the defaults ("jar": a validator of your own, used as it is)
+      "tx": {
+        "enabled": true,
+        "port": 8083,
+        "idleMinutes": 15,
+        "limitMinutes": 30,
+        "testsVersion": "current"
+      }
+      // where each run's TestReport is sent (a /testing module, say), and the API token for it:
+      // the name of an environment variable that holds it, or a file (never the token itself)
+      // , "reportServer": "https://npm.fhir.org/testing"
+      // , "reportTokenEnv": "FHIRSMITH_TESTING_TOKEN"
+    },
     // International Patient Summary documents, in projects, at /ips. See ips/readme.md
     "ips": {
       "enabled": false,
       // relative paths resolve under the data folder's databases directory
       "database": "ips/ips-content.db",
-      // the administrator: creates and deletes projects and users, and says who manages
-      // which project. No adminPassword, no administrator
-      "adminUsername": "admin",
-      // "adminPassword": "<!-- secret -->",
-      // signs the login cookie; without it logins don't survive a restart
-      // "sessionSecret": "<!-- random string -->",
-      // the login cookie is HTTPS-only unless this is false (e.g. for local testing over http)
-      // "cookieSecure": true,
-      // failed-login attempts allowed per IP per 15 minutes (default 20)
-      "loginAttemptsPerWindow": 20,
+      // users and logins are the server's ("auth" above): its administrators create and delete
+      // projects, and say who manages which (the ips "manager" role)
       // the biggest document accepted, in bytes (default 10MB)
       "maxSize": 10485760,
       // documents submitted per IP address per window; max 0 turns the limit off
@@ -517,13 +557,14 @@
       // models are built in (ips/ai-client.js DEFAULT_PRICES); anything here overrides them
       // "ai": { "provider": "anthropic", "model": "claude-sonnet-5-5", "apiKey": "...", "dailyCap": 50,
       //         "prices": { "claude-sonnet-5-5": { "input": 3, "output": 15 } } },
-      // the secret the projects' own AI keys are encrypted with in the database (else the
-      // sessionSecret is used; with neither, projects cannot keep their own accounts)
+      // the secret the projects' own AI keys are encrypted with in the database (else the module's
+      // old sessionSecret, if it is still there - keys stored before were encrypted with it; with
+      // neither, projects cannot keep their own accounts)
       // "aiKeySecret": "<!-- random string -->",
       // sharing a document as a QR code - a SMART Health Link, or a Verifiable Health Link
       // signed as the GDHCN does it - through an SHL server: this server's own shl module
-      // ("server": "/shl"; the password is taken from modules.shl when left out) or another
-      // FHIRsmith's ("server": "https://host/shl", "password": its password). days: how long
+      // ("server": "/shl", the default when the shl module is on) or another FHIRsmith's
+      // ("server": "https://host/shl", "token": an API token of a user there with the shl "create" role). days: how long
       // the shared copy lives (100); viewer: the SHL viewer the QR opens (this server's own, /ips/view)
       // "shl": { "server": "/shl", "days": 100 },
       // the SHL viewer at /ips/view (on unless enabled is false): other systems can name it as the
@@ -565,6 +606,27 @@
         "autoLoadPackages": true
         // , "profiles": ["http://hl7.org/fhir/uv/ips/StructureDefinition/Bundle-uv-ips"]
       }
+    },
+    // Database-backed FHIR RESTful servers. See rest/README.md. config.json says only where
+    // each endpoint is and which database it uses: everything else about an endpoint is kept
+    // in its own database. Users get the rest read / write / manage roles per endpoint
+    "rest": {
+      "enabled": false,
+      "endpoints": [
+        {
+          "path": "/fhir/r4",
+          // fixed when the database is made
+          "fhirVersion": "4.0.1",
+          // a SQLite file (relative paths resolve under the databases directory), or MySQL:
+          // { "type": "mysql", "host": "localhost", "database": "fhir_r4", "user": "fhirsmith",
+          //   "passwordEnv": "FHIR_R4_DB_PASSWORD" } - never a password here: passwordEnv names
+          // an environment variable, passwordFile a file only the server can read
+          "database": { "type": "sqlite", "file": "rest/fhir-r4.db" },
+          // settings written into a new database (rest/README.md, "Settings"); after that the
+          // database's own values are used
+          "initialSettings": { "name": "FHIRsmith R4 test server", "anonymous": "read", "txServer": "/tx/r4" }
+        }
+      ]
     }
   }
 }

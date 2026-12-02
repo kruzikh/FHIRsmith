@@ -20,17 +20,16 @@ process.env.UV_THREADPOOL_SIZE ??= '16';
 // node server.js --check (or -t, as nginx has it): check the configuration - config.json, the
 // files it names, the folders the server writes to, and with --role what the role makes of it -
 // print what's wrong, and exit 0 if nothing is, 1 if something is. Before anything else, so
-// nothing is made, logged or started (library/config-check.js)
-if (require('./library/config-check').wantsCheck(process.argv.slice(2))) {
-  process.exit(require('./library/config-check').runCheck(process.argv.slice(2)));
+// nothing is made, logged or started (library/server/config-check.js)
+if (require('./library/server/config-check').wantsCheck(process.argv.slice(2))) {
+  process.exit(require('./library/server/config-check').runCheck(process.argv.slice(2)));
 }
 
 // Logging starts before anything else, so that a server that fails to start (bad config.json, a
 // missing dependency, an unwritable folder) says why in the log as well as on stderr. It starts with
 // the logger defaults; config.logging is applied once config.json has been read
-const folders = require('./library/folder-setup');
-const { boundedWeakETag } = require('./library/etags');
-const Logger = require('./library/logger');
+const folders = require('./library/server/folder-setup');
+const Logger = require('./library/server/logger');
 let bootLog;
 try {
   bootLog = Logger.getInstance().child({ module: 'server' });
@@ -50,31 +49,32 @@ function startupFailure(error) {
 process.on('uncaughtException', startupFailure);
 
 const express = require('express');
+const rateLimit = require('express-rate-limit');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { statSync, readdirSync } = require('fs');
 const escape = require('escape-html');
-const { resolveWithin } = require('./library/path-safety');
-const { readProcessMemory } = require('./library/cgroup-memory');
-const memoryGuard = require('./library/memory-guard');
-const { applyKeepAliveTimeouts } = require('./library/keep-alive');
-const { countStaticResponses } = require('./library/static-response-stats');
-const { trimNativeMemory } = require('./library/native-memory');
-const { NpmAudit } = require('./library/npm-audit');
-const Mailer = require('./library/mailer');
-const DailyReport = require('./library/daily-report');
-const BlockMonitor = require('./library/block-monitor');
-const { maxBodyBytes } = require('./library/body-limit');
+const { resolveWithin } = require('./library/security/path-safety');
+const { readProcessMemory } = require('./library/monitor/cgroup-memory');
+const memoryGuard = require('./library/monitor/memory-guard');
+const { applyKeepAliveTimeouts } = require('./library/server/keep-alive');
+const { countStaticResponses } = require('./library/server/static-response-stats');
+const { trimNativeMemory } = require('./library/monitor/native-memory');
+const { NpmAudit } = require('./library/security/npm-audit');
+const Mailer = require('./library/utils/mailer');
+const DailyReport = require('./library/server/daily-report');
+const BlockMonitor = require('./library/server/block-monitor');
+const { maxBodyBytes } = require('./library/server/body-limit');
 
 // Load configuration (from the data directory)
 let config;
 const configPath = folders.filePath('config.json');
 bootLog.info(`Reading configuration from ${configPath}`);
 try {
-  // JSON, with // and /* */ comments allowed (library/config-reader.js)
-  config = require('./library/config-reader').readConfig(configPath);
+  // JSON, with // and /* */ comments allowed (library/utils/config-reader.js)
+  config = require('./library/utils/config-reader').readConfig(configPath);
   // the server block is optional (every setting in it has a default)
   config.server = config.server || {};
 } catch (error) {
@@ -83,19 +83,19 @@ try {
   process.exit(1);
 }
 
-// what --check would say about it (library/config-check.js): logged once logging is configured,
+// what --check would say about it (library/server/config-check.js): logged once logging is configured,
 // below. Checked before the role changes it. Nothing here stops the server - what it can't run
 // with, it refuses as it starts, as before
 let configReport = null;
 try {
-  configReport = require('./library/config-check').checkParsedConfig(config, { dataDir: folders.dataDir(), environment: false });
+  configReport = require('./library/server/config-check').checkParsedConfig(config, { dataDir: folders.dataDir(), environment: false });
 } catch (error) {
   bootLog.warn(`The configuration couldn't be checked: ${error.message}`);
 }
 
 // --role=master|tx-worker (cluster.md). With no role this is null and the configuration is
 // untouched: every `if (role)` below is skipped
-const { parseRole, applyRole, describeRole } = require('./library/role');
+const { parseRole, applyRole, describeRole, roleLabel } = require('./library/cluster/role');
 let role;
 try {
   role = parseRole(process.argv.slice(2), process.env);
@@ -109,6 +109,12 @@ try {
 
 Logger.getInstance().configure(config.logging || {});
 const serverLog = Logger.getInstance().child({ module: 'server' });
+
+// node server.js --password-link {login or email}: print a link that sets an account's password,
+// and exit (library/security/auth/cli.js)
+if (require('./library/security/auth/cli').wantsPasswordLink(process.argv.slice(2))) {
+  process.exit(require('./library/security/auth/cli').runPasswordLink(process.argv.slice(2), config, { databasesDir: folders.databasesDir() }));
+}
 if (configReport) {
   for (const e of configReport.errors) {
     serverLog.error(`Configuration: ${e.where}: ${e.message}`);
@@ -144,24 +150,27 @@ serverLog.info(`Loaded Configuration. Active modules = ${activeModules}`);
 
 // Import modules
 const SHLModule = require('./shl/shl.js');
+const { isOwnShlServer } = require('./ips/share.js');
 const VCLModule = require('./vcl/vcl.js');
 const xigModule = require('./xig/xig.js');
 const PackagesModule = require('./packages/packages.js');
 const RegistryModule = require('./registry/registry.js');
 const PublisherModule = require('./publisher/publisher.js');
-const TokenModule = require('./token/token.js');
-const NpmProjectorModule = require('./npmprojector/npmprojector.js');
 const TXModule = require('./tx/tx.js');
 const TestingModule = require('./testing/testing.js');
+const TesterModule = require('./tester/tester.js');
 const IpsModule = require('./ips/ips.js');
+const RestModule = require('./rest/rest.js');
 
-const htmlServer = require('./library/html-server');
+const htmlServer = require('./library/html/html-server');
+const auth = require('./library/security/auth');
+const keystore = require('./library/security/keystore');
 const ServerStats = require("./stats");
-const { connectMetrics, graphData, externalSummary } = require('./library/cluster-metrics');
-const { connectCounts } = require('./library/cluster-counts');
-const { startStallWatchdog } = require('./library/stall-watchdog');
-const { connectClusterEvents } = require('./library/cluster-events');
-const { connectStatus, ownFigures, clusterView, processView, storageView, clusterSummary, processSummary, STATUS_INTERVAL_MS } = require('./library/cluster-status');
+const { connectMetrics, graphData, externalSummary } = require('./library/cluster/cluster-metrics');
+const { connectCounts } = require('./library/cluster/cluster-counts');
+const { startStallWatchdog } = require('./library/monitor/stall-watchdog');
+const { connectClusterEvents } = require('./library/cluster/cluster-events');
+const { connectStatus, ownFigures, clusterView, processView, storageView, jobsView, jobProblems, clusterSummary, processSummary, STATUS_INTERVAL_MS } = require('./library/cluster/cluster-status');
 const {Liquid} = require("liquidjs");
 const FolderModule = require("./folder/folder");
 const ExtensionTrackerModule = require("./extension-tracker/extension-tracker");
@@ -180,20 +189,21 @@ const app = express();
 // quiet about it: ERR_ERL_PERMISSIVE_TRUST_PROXY). See nginx.md.
 const DEFAULT_TRUST_PROXY = 'loopback, linklocal, uniquelocal';
 app.set('trust proxy', config.server.trustProxy ?? DEFAULT_TRUST_PROXY);
-// Express's weak ETag, but not for large bodies: hashing them costs more than it's worth (library/etags.js)
-app.set('etag', boundedWeakETag());
+// no ETag from Express (a hash of every response body): the tx module gives stored resources
+// their own, without hashing, and nothing else is revalidated (library/fhir/etags.js)
+app.set('etag', false);
 
 const PORT = (role && role.port) || process.env.PORT || config.server.port || 3000;
 // with a role, loopback unless server.cluster.bindAddress says otherwise (cluster.md); with
 // none, every interface, as before
-const HOST = role ? require('./library/role').bindAddress(config) : null;
+const HOST = role ? require('./library/cluster/role').bindAddress(config) : null;
 
 // Middleware
 // The event loop held for 2 seconds or more: logged with the requests in flight, and counted for
-// the daily report (library/block-monitor.js). It knows the requests from here on
+// the daily report (library/server/block-monitor.js). It knows the requests from here on
 const blockMonitor = new BlockMonitor({ log: serverLog });
 app.use(blockMonitor.middleware());
-// The requests this process has in flight, for the status panel (library/cluster-status.js)
+// The requests this process has in flight, for the status panel (library/cluster/cluster-status.js)
 let inFlight = 0;
 app.use((req, res, next) => {
   inFlight++;
@@ -212,6 +222,9 @@ app.use((req, res, next) => {
 // doesn't even have its body parsed. /dashboard stays reachable so the state can be seen.
 app.use(memoryGuard.middleware({ log: serverLog, exempt: ['/dashboard'],
   onReject: role ? () => stats?.countRefusedRequest() : undefined }));
+// What modules refuse by a request's headers, before its body is read (library/server/pre-body:
+// the tx module's uncachedMaxBodyMB)
+app.use(require('./library/server/pre-body').preBodyMiddleware());
 // The body parsers, for every module but those that read their own bodies with their own
 // limits and checks (the ips module: a document is read only once its submitter's token has
 // been checked, and no bigger than the module's maxSize)
@@ -222,7 +235,11 @@ const unlessOwnBody = (parser) => (req, res, next) => (ownsBody(req) ? next() : 
 const maxBody = maxBodyBytes(config.server);
 app.use(unlessOwnBody(express.raw({ type: 'application/fhir+json', limit: maxBody })));
 app.use(unlessOwnBody(express.raw({ type: 'application/fhir+xml', limit: maxBody })));
-app.use(unlessOwnBody(express.json({ limit: maxBody })));
+// (the text is kept too, as req.rawBody: the rest module reads it again, to keep decimals as
+// they were written and to find duplicate properties, which parsing loses)
+app.use(unlessOwnBody(express.json({ limit: maxBody, verify: (req, res, buf) => {
+  req.rawBody = buf;
+} })));
 app.use((req, res, next) => {
   const requestId = req.headers['x-request-id'];
   if (requestId) {
@@ -237,6 +254,14 @@ app.use((req, res, next) => {
 // duplicate, conflicting headers that browsers reject).
 app.use(cors(config.server.cors));
 
+// Who is logged in, for every module's pages: the session when the browser sent its cookie,
+// and the request, for the user's name (or Login) at the right of every page's top menu
+// (library/security/auth, [%account%] in the templates)
+// The browsers that send the session cookie are rate limited (auth.requestsPerMinute); nobody
+// else is counted here
+app.use(rateLimit(auth.credentialLimits({ sessionOnly: true })));
+app.use(auth.pages);
+
 // Module instances
 const modules = {};
 
@@ -245,21 +270,23 @@ let disconnectMetrics = () => {};
 let disconnectCounts = null;
 let disconnectClusterEvents = () => {};
 let disconnectStatus = () => {};
-// The graphs on / and /dashboard, one component for every server (library/cluster-metrics.js):
+// The graphs on / and /dashboard, one component for every server (library/cluster/cluster-metrics.js):
 // on the master under the launcher, every process it reports; otherwise this process's own
 // samples as one series, with its memory guard's refusal threshold. `level`: the graphs' titles'
 function metricsTemplate(page, level = 4) {
-  const label = !role ? 'This process' : `${role.role === 'master' ? 'Master' : 'Worker'} ${config.modules.tx.instanceCode}`;
+  const label = !role ? 'This process' : `${roleLabel(role)} ${config.modules.tx.instanceCode}`;
   const guard = memoryGuard._state;
   // (legend: false - statusContent puts the graphs' key under "More")
   return [`cluster-${page}`, { metricsJson: graphData(stats, label, Date.now(), { rejectAt: guard.rejectAt, group: Boolean(guard.group) }), level, legend: false }];
 }
-// periodic npm advisory check of the installed packages - see library/npm-audit.js
+// periodic npm advisory check of the installed packages - see library/security/npm-audit.js
 let npmAudit = null;
-// watches the event loop: see library/stall-watchdog.js
+// watches the event loop: see library/monitor/stall-watchdog.js
 let stallWatchdog = null;
-// the daily report, emailed at midnight when "email" and "dailyReport.to" are configured - see library/daily-report.js
+// the daily report, emailed at midnight when "email" and "dailyReport.to" are configured - see library/server/daily-report.js
 let dailyReport = null;
+// outbound email (the daily report, password links), when config.email says how - see library/utils/mailer.js
+const mailer = new Mailer(config.email, Logger.getInstance().child({ module: 'email' }));
 
 // Initialize modules based on configuration
 async function initializeModules() {
@@ -267,17 +294,42 @@ async function initializeModules() {
   blockMonitor.stats = stats;
   if (role) {
     disconnectMetrics = connectMetrics(stats);
-    // a worker's request counts go to the master's statistics (library/cluster-counts.js)
+    // a worker's request counts go to the master's statistics (library/cluster/cluster-counts.js)
     disconnectCounts = connectCounts(stats, process, { role: role.role });
-    // and on the master, what the launcher saw, for the daily report (library/cluster-events.js)
+    // and on the master, what the launcher saw, for the daily report (library/cluster/cluster-events.js)
     disconnectClusterEvents = connectClusterEvents(stats, process, { role: role.role });
     // this process's figures for the status panel, and on the master the launcher's snapshot
-    // of them all (library/cluster-status.js)
+    // of them all (library/cluster/cluster-status.js)
     disconnectStatus = connectStatus(stats, process, { role: role.role,
       intervalMs: Number(config.server.cluster?.statusSeconds ?? STATUS_INTERVAL_MS / 1000) * 1000,
-      figures: () => ownFigures(stats, { inFlight: () => inFlight, refusing: () => memoryGuard.shouldReject() }) });
+      // (with the rest module's background work, from the process that runs it)
+      figures: () => ({ ...ownFigures(stats, { inFlight: () => inFlight, refusing: () => memoryGuard.shouldReject() }),
+        jobs: modules.rest ? modules.rest.jobStatus() : null }) });
   }
   npmAudit = new NpmAudit(config.npmAudit || {}, Logger.getInstance().child({ module: 'npm-audit' }), __dirname, stats);
+
+  // The one login system, before any module: they all ask it who a request is (library/security/auth)
+  auth.initialize(config.auth || {}, {
+    log: Logger.getInstance().child({ module: 'auth' }),
+    mailer,
+    hostName: config.hostName,
+    databasesDir: folders.databasesDir()
+  });
+  app.use('/auth', auth.router());
+
+  // The key store, after the login system: public keys, and the key pairs the server holds for
+  // users and for itself (library/security/keystore)
+  if (config.keystore?.enabled) {
+    keystore.initialize(config.keystore, {
+      log: Logger.getInstance().child({ module: 'keystore' }),
+      databasesDir: folders.databasesDir(),
+      auth
+    });
+    auth.defineModule('keystore', { title: 'Keys', path: '/keys' });
+    auth.addAccountPage('keystore', { label: 'Your keys', path: '/keys/mine', description: 'upload your public keys, or have the server make key pairs for you' });
+    auth.addAdminPage('keystore', { label: 'Keys', path: '/keys/admin', description: 'the system\'s key pairs; revoking and deleting keys' });
+    app.use('/keys', keystore.router());
+  }
 
   // Initialize SHL module
   if (config.modules?.shl?.enabled) {
@@ -358,33 +410,6 @@ async function initializeModules() {
     }
   }
 
-  // Initialize Token module
-  if (config.modules?.token?.enabled) {
-    try {
-      serverLog.info('Initializing module: token...');
-      modules.token = new TokenModule(stats.forModule('token'));
-      await modules.token.initialize(config.modules.token);
-      app.use('/token', modules.token.router);
-    } catch (error) {
-      serverLog.error('Failed to initialize Token module:', error);
-      throw error;
-    }
-  }
-
-  // Initialize NpmProjector module
-  if (config.modules?.npmprojector?.enabled) {
-    try {
-      serverLog.info('Initializing module: npmprojector...');
-      modules.npmprojector = new NpmProjectorModule(stats.forModule('npmprojector'));
-      await modules.npmprojector.initialize(config.modules.npmprojector);
-      const basePath = NpmProjectorModule.getBasePath(config.modules.npmprojector);
-      app.use(basePath, modules.npmprojector.router);
-    } catch (error) {
-      serverLog.error('Failed to initialize NpmProjector module:', error);
-      throw error;
-    }
-  }
-
 
   if (config.modules?.['ext-tracker']?.enabled) {
     try {
@@ -407,13 +432,34 @@ async function initializeModules() {
       throw error;
     }
   }
+  if (config.modules?.tester?.enabled) {
+    try {
+      serverLog.info('Initializing module: tester...');
+      modules.tester = new TesterModule(stats.forModule('tester'));
+      await modules.tester.initialize(config.modules.tester, { hostName: config.hostName });
+      app.use('/tester', modules.tester.router);
+      // the packages module's link to the npm registry check, which is the tester's
+      if (modules.packages && modules.tester.npm.enabled) {
+        modules.packages.npmCheckAt = '/tester?kind=npm';
+      }
+    } catch (error) {
+      serverLog.error('Failed to initialize tester module:', error);
+      throw error;
+    }
+  }
   if (config.modules?.ips?.enabled) {
     try {
       serverLog.info('Initializing module: ips...');
-      // sharing through this server's own shl module: its password, unless the ips
-      // configuration names an SHL server of its own
-      if (config.modules.ips.shl && !config.modules.ips.shl.password && config.modules.shl?.password) {
-        config.modules.ips.shl = { server: '/shl', ...config.modules.ips.shl, password: config.modules.shl.password };
+      // sharing through this server's own shl module, unless the ips configuration names an
+      // SHL server of its own (with a token for it)
+      if (config.modules.ips.shl && !config.modules.ips.shl.server && config.modules.shl?.enabled) {
+        config.modules.ips.shl = { server: '/shl', ...config.modules.ips.shl };
+      }
+      // an SHL server named by URL that is this server's own shl module (its hostName, or
+      // auth.publicUrl, and /shl) is called in process, as this server - it needs no token
+      if (config.modules.ips.shl && config.modules.shl?.enabled && isOwnShlServer(config.modules.ips.shl.server, { hostName: config.hostName, publicUrl: config.auth?.publicUrl })) {
+        serverLog.info(`IPS module: ${config.modules.ips.shl.server} is this server's own shl module - shared in process`);
+        config.modules.ips.shl = { ...config.modules.ips.shl, server: '/shl' };
       }
       // the SHL viewer checks VHL signatures with the certificates it trusts: this server's own
       // shl module's (it signs the VHLs the ips module shares), unless told otherwise
@@ -439,9 +485,29 @@ async function initializeModules() {
     try {
       serverLog.info('Initializing module: tx...');
       modules.tx = new TXModule(stats.forModule('tx'));
-      await modules.tx.initialize(config.modules.tx, app, { hostName: config.hostName });
+      // (the rest module's endpoints, for a tx library source that publishes one's terminology)
+      await modules.tx.initialize(config.modules.tx, app, { hostName: config.hostName, restEndpoints: config.modules?.rest?.endpoints });
     } catch (error) {
       serverLog.error('Failed to initialize TX module:', error);
+      throw error;
+    }
+  }
+
+  // Initialize the rest module: database-backed FHIR endpoints, mounted at their own paths
+  // like the tx module's. After tx, so an endpoint's terminology server can be the tx module's
+  // own endpoint, in process. Only the master migrates; the jobs and queues run in the jobs
+  // process (--role=jobs) when the cluster has one, else on the master (library/cluster/role.js)
+  if (config.modules?.rest?.enabled) {
+    try {
+      serverLog.info('Initializing module: rest...');
+      modules.rest = new RestModule(stats.forModule('rest'));
+      const { runsRestJobs, FRONT_DOOR_ENV } = require('./library/cluster/role');
+      await modules.rest.initialize(config.modules.rest, app, {
+        hostName: config.hostName, master: !role || role.role === 'master', jobs: runsRestJobs(role, config), maxBody,
+        localBase: role && role.role === 'jobs' ? process.env[FRONT_DOOR_ENV] : undefined
+      });
+    } catch (error) {
+      serverLog.error('Failed to initialize rest module:', error);
       throw error;
     }
   }
@@ -481,9 +547,6 @@ async function loadTemplates() {
     const publisherTemplatePath = path.join(__dirname, 'publisher', 'publisher-template.html');
     htmlServer.loadTemplate('publisher', publisherTemplatePath);
 
-    // Load Token template
-    const tokenTemplatePath = path.join(__dirname, 'token', 'token-template.html');
-    htmlServer.loadTemplate('token', tokenTemplatePath);
 
   } catch (error) {
     serverLog.error('Failed to load templates:', error);
@@ -492,7 +555,7 @@ async function loadTemplates() {
 }
 
 // The request count in /dashboard/status.json: on the master under the launcher, what its
-// statistics hold, its own and the workers' it has merged (library/cluster-counts.js), which
+// statistics hold, its own and the workers' it has merged (library/cluster/cluster-counts.js), which
 // arrive up to a minute late; otherwise this process's
 function requestCounts() {
   if (role && role.role === 'master' && process.send) {
@@ -504,7 +567,7 @@ function requestCounts() {
   return { count: stats.requestCount, detail: `static: ${stats.staticRequestCount}` };
 }
 
-// The status panel's view (library/cluster-status.js, tx/html/status-panel.liquid): the
+// The status panel's view (library/cluster/cluster-status.js, tx/html/status-panel.liquid): the
 // cluster's on the master under the launcher, once its first snapshot has come; else this
 // process's own, labelled as what it is
 function statusView() {
@@ -528,7 +591,7 @@ function statusView() {
     guard: { measure: g.sampleRss, limit: g.limit, rejectAt: g.rejectAt, abortAt: g.abortAt, rejectFraction: g.rejectFraction,
       abortFraction: g.abortFraction, group: Boolean(g.group), fileBacked: g.excludeFileBacked }
   }, !role ? { heading: 'Server', meta: ['one process'] } : {
-    heading: `${role.role === 'master' ? 'Master' : 'Worker'} ${code}`,
+    heading: `${roleLabel(role)} ${code}`,
     meta: role.role === 'master' && process.send ? ['this process', 'waiting for the launcher\'s first snapshot'] : ['this process only']
   });
 }
@@ -550,6 +613,7 @@ function statusLine() {
   const disk = logs ? logs.disk : null;
   const failedTasks = stats.failedTasks();
   const other = npmAudit && npmAudit.enabled && npmAudit.checkedAt && npmAudit.isSerious() ? [`npm audit: ${npmAudit.summary()}`] : [];
+  other.push(...jobProblems(jobSources()));
   const cluster = clusterStatus();
   if (cluster) {
     return clusterSummary(cluster, { uptime, uptimeSub, disk, failedTasks, other });
@@ -601,6 +665,10 @@ async function statusContent(liquid, page, level, { notes = [], details = '', mo
     content += await liquid.renderFile('external-metrics', { external, level: level + 1 });
   }
   content += await liquid.renderFile('status-panel', { view: storageStatusView(), level: level + 1 });
+  const jobs = jobsStatusView();
+  if (jobs) {
+    content += await liquid.renderFile('status-panel', { view: jobs, level: level + 1 });
+  }
   content += backgroundTasks(level + 1);
   content += more;
   content += '</details>';
@@ -624,6 +692,22 @@ function externalStatus(now = Date.now()) {
   };
 }
 
+// Where the rest module's background work is reported from (library/cluster/cluster-status.js
+// jobsView): on the master under the launcher, the processes that sent it (the jobs process);
+// else this process, if it runs the jobs
+function jobSources() {
+  const cluster = clusterStatus();
+  if (cluster) {
+    return cluster.processes.filter(p => p.jobs).map(p => ({ label: p.label, jobs: p.jobs }));
+  }
+  const own = modules.rest ? modules.rest.jobStatus() : null;
+  return own ? [{ label: 'this process', jobs: own }] : [];
+}
+
+function jobsStatusView() {
+  return jobsView(jobSources());
+}
+
 // The storage tiles below the graphs: closure tables, logs, disk
 function storageStatusView() {
   const logs = logFigures();
@@ -633,10 +717,101 @@ function storageStatusView() {
   });
 }
 
-// The launcher's snapshot of every process (library/cluster-status.js), on the master under
+// The launcher's snapshot of every process (library/cluster/cluster-status.js), on the master under
 // the launcher once one has come; else null, and the table is this process's
 function clusterStatus() {
   return role && role.role === 'master' && stats.clusterStatus ? stats.clusterStatus : null;
+}
+
+// the module images (static/assets/images/{name}.png, 64x64), as they are: one that isn't
+// there is a space the same size, so the panels line up
+const MODULE_IMAGES = path.join(__dirname, 'static', 'assets', 'images');
+
+/** A link, for a module's panel */
+function link(href, text) {
+  return `<a href="${escape(href)}" class="text-decoration-none">${escape(text)}</a>`;
+}
+
+/**
+ * The panels of the modules that are on, in their default order: each { key (the module's
+ * name, as homePage.order and homePage.modules name it), image, title, description, links }
+ */
+function modulePanels() {
+  const panels = [];
+  const add = (key, on, image, title, description, links) => {
+    if (on) {
+      panels.push({ key, image, title, description, links });
+    }
+  };
+  add('packages', config.modules?.packages?.enabled, 'packages', 'Package Server', 'Browse and download FHIR Implementation Guide packages',
+    [link('/packages', 'Packages'), link('/packages/openapi', 'API')]);
+  add('keys', config.keystore?.enabled, 'keys', 'Keys', 'Public keys for checking signatures', [link('/keys', 'Keys'), link('/keys/jwks.json', 'JWKS')]);
+  add('xig', config.modules?.xig?.enabled, 'xig', 'FHIR IG Statistics', 'Statistics and analysis of FHIR Implementation Guides', [link('/xig', 'XIG')]);
+  add('shl', config.modules?.shl?.enabled, 'shl', 'SHL Server', 'SMART Health Links management and validation', [link('/shl', 'SHL')]);
+  add('vcl', config.modules?.vcl?.enabled, 'vcl', 'VCL Server', 'ValueSet Compose Language expression parsing', [link('/VCL', 'VCL')]);
+  add('registry', config.modules?.registry?.enabled, 'registry', 'Terminology Server Registry',
+    'Discover and query FHIR terminology servers for code system and value set support', [link('/tx-reg', 'Registry'), link('/tx-reg/openapi', 'API')]);
+  add('publisher', config.modules?.publisher?.enabled, 'publisher', 'FHIR Publisher', 'Manage FHIR Implementation Guide publication tasks and approvals',
+    [link('/publisher', 'Publisher')]);
+  add('ext-tracker', config.modules?.['ext-tracker']?.enabled, 'extension-tracker', 'Extension Tracker', 'View of Extension Usage',
+    [link('/ext-tracker', 'Extension Tracker')]);
+  add('testing', config.modules?.testing?.enabled, 'testing', 'Test Reports', 'TestReports submitted by TxTester and other test tools',
+    [link('/testing', 'Test Reports'), link('/testing/openapi', 'API')]);
+  if (config.modules?.tester?.enabled) {
+    const links = [link('/tester', 'FHIR servers')];
+    if (modules.tester && modules.tester.npm.enabled) {
+      links.push(link('/tester?kind=npm', 'npm registries'));
+    }
+    if (modules.tester && modules.tester.tx.enabled) {
+      links.push(link('/tester?kind=tx', 'terminology servers'));
+    }
+    add('tester', true, 'tester', 'Tester',
+      'Run tests against a server: the FHIRsmith RESTful API tests, the npm registry checks, or the HL7 terminology service tests', links);
+  }
+  add('ips', config.modules?.ips?.enabled, 'ips', 'IPS', 'Collections of International Patient Summary documents, each with its own FHIR endpoint',
+    [link('/ips', 'IPS')]);
+  add('rest', config.modules?.rest?.enabled, 'rest', 'FHIR REST', 'Database-backed FHIR servers',
+    (config.modules?.rest?.endpoints || []).map(e => link(String(e.path), `${e.path} (FHIR v${e.fhirVersion})`)));
+  add('folder', config.modules?.folder?.enabled, 'folder', 'Cache Folder', 'Cache Folder for Kindling: file folders with write control',
+    (config.modules?.folder?.folders || []).filter(fc => fc.enabled !== false).map(fc => link(String(fc.url), String(fc.name))));
+  // (the OpenAPI description is for the R5 endpoints)
+  add('tx', config.modules?.tx?.enabled, 'tx', 'TX Terminology Server', 'FHIR terminology services (CodeSystem, ValueSet, ConceptMap)',
+    (config.modules?.tx?.endpoints || []).map(e => link(String(e.path), `${e.path} (FHIR v${e.fhirVersion}${e.context ? ', context: ' + e.context : ''})`) +
+      (String(e.fhirVersion).startsWith('5') ? ` (${link(e.path + '/openapi', 'API')})` : '')));
+  return panels;
+}
+
+/**
+ * The panels as the configuration has them (homePage): its order first (the modules it names,
+ * in that order; the others after, in their default order), its title and description for a
+ * module in place of the module's own, and without the modules it hides (which still run)
+ */
+function homePanels() {
+  const home = config.homePage || {};
+  const order = Array.isArray(home.order) ? home.order : [];
+  const own = home.modules || {};
+  const rank = (p) => {
+    const i = order.indexOf(p.key);
+    return i < 0 ? order.length : i;
+  };
+  return modulePanels()
+    .filter(p => own[p.key]?.hide !== true)
+    .map((p, i) => ({ ...p, i, title: own[p.key]?.title || p.title, description: own[p.key]?.description || p.description }))
+    .sort((a, b) => rank(a) - rank(b) || a.i - b.i);
+}
+
+/**
+ * A module's panel on the home page: its image on the left; then its title and what it does,
+ * and the links to its end points
+ * @param {Object} panel - { image (static/assets/images/{image}.png), title, description, links (HTML, from link()) }
+ */
+function modulePanel({ image, title, description, links }) {
+  const img = fs.existsSync(path.join(MODULE_IMAGES, image + '.png'))
+    ? `<img src="/assets/images/${escape(image)}.png" width="64" height="64" alt="" style="flex: none; width: 64px; height: 64px; object-fit: contain"/>`
+    : '<span style="flex: none; width: 64px; height: 64px"></span>';
+  return '<li class="list-group-item" style="display: flex; align-items: center; gap: 1em">' + img +
+    `<div><div><strong>${escape(title)}</strong>: ${escape(description)}</div>` +
+    (links.length ? `<div style="margin-top: 0.25em">${links.join(' &middot; ')}</div>` : '') + '</div></li>';
 }
 
 async function buildRootPageContent() {
@@ -648,119 +823,15 @@ async function buildRootPageContent() {
   content += '<h3>Available Modules</h3>';
   content += '<ul class="list-group">';
 
-  // Check which modules are enabled and add them to the list
-  if (config.modules?.packages?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/packages" class="text-decoration-none">Package Server</a>: Browse and download FHIR Implementation Guide packages (<a href="/packages/openapi">API</a>)';
-    content += '</li>';
-  }
-
-  if (config.modules?.xig?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/xig" class="text-decoration-none">FHIR IG Statistics</a>: Statistics and analysis of FHIR Implementation Guides';
-    content += '</li>';
-  }
-
-  if (config.modules?.shl?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/shl" class="text-decoration-none">SHL Server</a>: SMART Health Links management and validation';
-    content += '</li>';
-  }
-
-  if (config.modules?.vcl?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/VCL" class="text-decoration-none">VCL Server</a>: ValueSet Compose Language expression parsing';
-    content += '</li>';
-  }
-
-  if (config.modules?.registry?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/tx-reg" class="text-decoration-none">Terminology Server Registry</a>: ';
-    content += 'Discover and query FHIR terminology servers for code system and value set support (<a href="/tx-reg/openapi">API</a>)';
-    content += '</li>';
-  }
-
-  if (config.modules?.publisher?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/publisher" class="text-decoration-none">FHIR Publisher</a>: ';
-    content += 'Manage FHIR Implementation Guide publication tasks and approvals';
-    content += '</li>';
-  }
-
-  if (config.modules?.token?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/token" class="text-decoration-none">Token Server</a>: ';
-    content += 'OAuth authentication and API key management for FHIR services';
-    content += '</li>';
-  }
-
-  if (config.modules?.npmprojector?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/npmprojector" class="text-decoration-none">NpmProjector</a>: ';
-    content += 'Hot-reloading FHIR server with FHIRPath-based search indexes';
-    content += '</li>';
-  }
-
-  if (config.modules?.['ext-tracker']?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/ext-tracker" class="text-decoration-none">Extension Tracker</a>: ';
-    content += 'View of Extension Usage';
-    content += '</li>';
-  }
-
-  if (config.modules?.testing?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/testing" class="text-decoration-none">Test Reports</a>: ';
-    content += 'TestReports submitted by TxTester and other test tools (<a href="/testing/openapi">API</a>)';
-    content += '</li>';
-  }
-
-  if (config.modules?.ips?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<a href="/ips" class="text-decoration-none">IPS</a>: ';
-    content += 'Collections of International Patient Summary documents, each with its own FHIR endpoint';
-    content += '</li>';
-  }
-
-  if (config.modules?.folder?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<strong>Cache Folder</strong>: ';
-    content += 'Cache Folder for Kindling';
-    const folders = config.modules.folder.folders || [];
-    content += '<ul class="mt-2 mb-0">';
-    for (const fc of folders) {
-      if (fc.enabled === false) continue;
-      content += '<li>';
-      content += `<a href="${fc.url}" class="text-decoration-none">${fc.name}</a>: `;
-      content += 'File folder with write control';
-      content += '</li>';
-    }
-    content += '</ul>';
-    content += '</li>';
-  }
-
-
-  if (config.modules?.tx?.enabled) {
-    content += '<li class="list-group-item">';
-    content += '<strong>TX Terminology Server</strong>: ';
-    content += 'FHIR terminology services (CodeSystem, ValueSet, ConceptMap)';
-    if (config.modules.tx.endpoints && config.modules.tx.endpoints.length > 0) {
-      content += '<ul class="mt-2 mb-0">';
-      for (const endpoint of config.modules.tx.endpoints) {
-        // the OpenAPI description is for the R5 endpoints
-        const api = String(endpoint.fhirVersion).startsWith('5') ? ` (<a href="${endpoint.path}/openapi">API</a>)` : '';
-        content += `<li><a href="${endpoint.path}" class="text-decoration-none">${endpoint.path}</a> (FHIR v${endpoint.fhirVersion}${endpoint.context ? ', context: ' + endpoint.context : ''})${api}</li>`;
-      }
-      content += '</ul>';
-    }
-    content += '</li>';
+  for (const panel of homePanels()) {
+    content += modulePanel(panel);
   }
 
   content += '</ul>';
 
   content += '<hr/>';
 
-  // the status line, the graphs and the tasks at work; the rest under "More" (library/cluster-status.js)
+  // the status line, the graphs and the tasks at work; the rest under "More" (library/cluster/cluster-status.js)
   const liquid = new Liquid({
     root: path.join(__dirname, 'tx', 'html'),
     extname: '.liquid'
@@ -854,7 +925,7 @@ const staticFiles = express.Router();
 if (config.server?.webBase) {
   const overrideDir = path.resolve(config.server.webBase);
   // Anything under overrideDir may be served; nothing outside it may - see
-  // library/path-safety.js for why path.join is not enough on its own.
+  // library/security/path-safety.js for why path.join is not enough on its own.
   staticFiles.use((req, res, next) => {
     const filePath = resolveWithin(overrideDir, req.path);
     if (filePath === null) {
@@ -877,7 +948,7 @@ app.use(countStaticResponses(staticFiles, () => { stats.staticRequestCount++; })
 
 // The status panel's figures, machine-readable (cluster.md, "Status"). Under /dashboard, so the
 // memory guard never refuses it. On the master under the launcher: the launcher's snapshot of
-// every process (library/cluster-status.js); otherwise this process's own figures
+// every process (library/cluster/cluster-status.js); otherwise this process's own figures
 app.get('/dashboard/status.json', (req, res) => {
   stats.requestCount++;
   const requests = requestCounts();
@@ -913,7 +984,7 @@ app.get('/dashboard', async (req, res) => {
     }
 
     const startTime = Date.now();
-    // the status line, the graphs and the tasks at work; the rest under "More" (library/cluster-status.js)
+    // the status line, the graphs and the tasks at work; the rest under "More" (library/cluster/cluster-status.js)
     const liquid = new Liquid({
       root: path.join(__dirname, 'tx', 'html'),
       extname: '.liquid'
@@ -1077,21 +1148,22 @@ async function startServer() {
       if (role && process.send) {
         // to the launcher (cluster.js): ready, from this process itself
         try {
-          process.send({ type: require('./library/role').READY, pid: process.pid });
+          process.send({ type: require('./library/cluster/role').READY, pid: process.pid });
         } catch {
           // the launcher has gone; the disconnect handler below shuts this process down
         }
       }
     };
     const server = HOST ? app.listen(PORT, HOST, listening) : app.listen(PORT, listening);
-    // idle connections stay open longer than nginx keeps them (see library/keep-alive.js)
+    // idle connections stay open longer than nginx keeps them (see library/server/keep-alive.js)
     applyKeepAliveTimeouts(server);
     npmAudit.start();
     dailyReport = new DailyReport(config.dailyReport, {
       log: Logger.getInstance().child({ module: 'daily-report' }),
       stats: stats,
-      modules: modules,
-      mailer: new Mailer(config.email, Logger.getInstance().child({ module: 'email' })),
+      // the login system's paragraph (library/security/auth) comes before the modules'
+      modules: { auth, ...(keystore.initialized ? { keystore } : {}), ...modules },
+      mailer,
       npmAudit: npmAudit,
       version: packageJson.version,
       serverId: config.hostName,
@@ -1159,6 +1231,8 @@ async function shutdown() {
       serverLog.error(`Error shutting down ${moduleName} module:`, error);
     }
   }
+  keystore.shutdown();
+  auth.shutdown();
   stats.finishStats();
   disconnectMetrics();
   disconnectStatus();

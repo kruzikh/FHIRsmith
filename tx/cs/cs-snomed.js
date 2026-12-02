@@ -11,7 +11,7 @@ const {
 } = require('../sct/expressions');
 const {DesignationUse} = require("../library/designations");
 const {BaseCSServices} = require("./cs-base");
-const {formatDateMMDDYYYY} = require("../../library/utilities");
+const {formatDateMMDDYYYY} = require("../../library/utils/utilities");
 const {ConceptMap} = require("../library/conceptmap");
 const {ECLLexer, ECLParser, ECLNodeType, ECLTokenType, wildTermMatcher} = require("../sct/ecl");
 const {Issue} = require("../library/operation-outcome");
@@ -25,8 +25,8 @@ const {debugLog} = require("../operation-context");
 const {editionName, editionCode, SNOMED_LINKABLE_EDITIONS} = require("../sct/editions");
 const {SnomedTextIndex, SnomedTextIndexes, rankMatches} = require("../sct/text-index");
 const { TextQuery } = require("../library/text-match");
-const {Language} = require("../../library/languages");
-const regexUtilities = require("../../library/regex-utilities");
+const {Language} = require("../../library/i18n/languages");
+const regexUtilities = require("../../library/utils/regex-utilities");
 
 // Symbol key under which a resolved ECL filter analysis is memoised directly on
 // the ValueSet compose.include.filter element (`fc`). Symbol-keyed and defined
@@ -73,6 +73,20 @@ const ECL_DIALECT_ALIASES = {
   'sv-se': '46011000052107',
   'da-dk': '554461000005103'
 };
+
+// The English part of the same table read the other way: language reference set ->
+// the BCP 47 tag of the dialect it defines ('900000000000508004' -> 'en-GB'). A
+// description that is Preferred in one of these is the preferred term for that
+// dialect, which is what lets a request for en-GB be answered with the GB term and
+// not the US one. English only: it is the language in which one edition carries
+// two dialects' preferred terms side by side (the International edition's US and
+// GB reference sets), and the other languages' designations are left as they were.
+const LANGUAGE_REFSET_DIALECTS = Object.entries(ECL_DIALECT_ALIASES)
+  .filter(([alias]) => alias.startsWith('en-'))
+  .map(([alias, refset]) => {
+    const [lang, region] = alias.split('-');
+    return { refset: BigInt(refset), lang, tag: lang + '-' + region.toUpperCase() };
+  });
 
 // Context kinds matching Pascal enum
 
@@ -408,6 +422,64 @@ class SnomedServices {
   // Count of active concepts (status nibble == 0), computed once and cached.
   // Concepts are fixed-size records addressed by byte offset, so iterate by
   // ordinal via getConceptByCount. Used by the count=0 expansion fast path.
+  /**
+   * Every concept a whole-code-system expansion lists, in the order it lists them: the walk from
+   * the active roots down through the children (getConceptChildren order), each concept once, at
+   * the first place it is reached - as the expansion's own walk does (expand.js,
+   * includeCodeAndDescendants). Made once (letting other work run every few thousand concepts) and
+   * kept: a Uint32Array of concept indexes, 4 bytes a concept. With it, a page of the whole code
+   * system is a slice (tx.fhir.org, 2026-11: a client paging through all of SNOMED CT 1000 at a
+   * time took 4-9s a page by offset 300,000, as each page walked from the start)
+   * @param {function(): Promise} [pause] - awaited every few thousand concepts
+   * @returns {Promise<Uint32Array>}
+   */
+  wholeWalkOrder(pause = () => new Promise(resolve => setImmediate(resolve))) {
+    if (!this._wholeWalkOrder) {
+      this._wholeWalkOrder = this.#makeWholeWalkOrder(pause);
+      // a failure isn't kept: the next one tries again
+      this._wholeWalkOrder.catch(() => {
+        this._wholeWalkOrder = null;
+      });
+    }
+    return this._wholeWalkOrder;
+  }
+
+  async #makeWholeWalkOrder(pause) {
+    const out = [];
+    const visited = new Set();
+    let n = 0;
+    // preorder: a concept, then each of its children's walks in turn
+    const stack = [];
+    for (const rootId of this.activeRoots) {
+      const r = this.concepts.findConcept(rootId);
+      if (!r.found) {
+        continue;
+      }
+      stack.push({ list: [r.index], i: 0 });
+      while (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        if (top.i >= top.list.length) {
+          stack.pop();
+          continue;
+        }
+        const index = top.list[top.i++];
+        if (visited.has(index)) {
+          continue;
+        }
+        visited.add(index);
+        out.push(index);
+        if (++n % 4096 === 0) {
+          await pause();
+        }
+        const children = this.getConceptChildren(index);
+        if (children && children.length > 0) {
+          stack.push({ list: children, i: 0 });
+        }
+      }
+    }
+    return Uint32Array.from(out);
+  }
+
   activeConceptCount() {
     if (this._activeConceptCount != null) return this._activeConceptCount;
     let n = 0;
@@ -487,18 +559,32 @@ class SnomedServices {
   // with no displayLanguage is taken to mean everywhere else in the server. An
   // edition with no English at all still falls through to the any-refset step
   // below, so nothing regresses.
+  //
+  // The editions with an English language reference set of their own (Australia,
+  // Canada, New Zealand, Ireland) display from it first, so that a request with
+  // no language gets the national spelling. A concept their reference set does not
+  // cover falls back to the nearer of the two International dialects: GB English
+  // for Australia, New Zealand and Ireland, US English for Canada.
   _displayRefsetOrder() {
     if (this._dispOrder) return this._dispOrder;
     const idx = (id) => { const r = this.concepts.findConcept(id); return r.found ? r.index : -1; };
     const US = 900000000000509007n;   // US English
     const GB = 900000000000508004n;   // GB English
+    const AU = 32570271000036106n;    // Australian English
+    const CA = 19491000087109n;       // Canadian English
+    const NZ = 271000210107n;         // New Zealand English
+    const IE = 21000220103n;          // Irish English
     const byEdition = {
       '900000000000207008': [US],       // International Edition (US English is the default)
       '31000003106': [US],              // tx-ecosystem test edition (International-derived, US English default)
       '731000124108': [US],             // US Edition
       '5991000124107': [US],            // US Edition (with ICD-10-CM maps)
       '83821000000107': [GB],           // UK Edition
-      '999000021000000109': [GB]        // UK Clinical Edition
+      '999000021000000109': [GB],       // UK Clinical Edition
+      '32506021000036107': [AU, GB, US], // Australian Edition
+      '20621000087109': [CA, US, GB],   // Canadian Edition (English)
+      '21000210109': [NZ, GB, US],      // New Zealand Edition
+      '11000220105': [IE, GB, US]       // Irish Edition
     };
     const ids = byEdition[String(this.edition)] || [US, GB];
     this._dispOrder = ids.map(idx).filter((i) => i >= 0);
@@ -519,6 +605,51 @@ class SnomedServices {
       }
     }
     return -1;
+  }
+
+  // The dialect language reference sets (LANGUAGE_REFSET_DIALECTS) the loaded
+  // edition has, as [{refsetIdx, lang, tag}], resolved once per edition.
+  _dialectRefsets() {
+    if (this._dialects) return this._dialects;
+    this._dialects = [];
+    for (const d of LANGUAGE_REFSET_DIALECTS) {
+      const r = this.concepts.findConcept(d.refset);
+      if (r.found) this._dialects.push({ refsetIdx: r.index, lang: d.lang, tag: d.tag });
+    }
+    return this._dialects;
+  }
+
+  // The dialect tag ('en-GB') of a language reference set (a concept index), or
+  // null if it is not one of the known dialect reference sets.
+  _dialectOfRefset(refsetIdx) {
+    const d = this._dialectRefsets().find((e) => e.refsetIdx === refsetIdx);
+    return d ? d.tag : null;
+  }
+
+  // The dialects a description is the preferred term in: the tags of the known
+  // dialect reference sets that mark it Preferred, in the description's own
+  // language (so ['en-GB'], ['en-US', 'en-GB'], or [] for most descriptions of
+  // a national language whose reference set is not a known dialect).
+  _preferredDialects(description) {
+    const K = this._displayConstants();
+    const lang = SCT_LANGUAGE_CODES[description.lang] || 'en';
+    const tags = [];
+    for (const d of this._dialectRefsets()) {
+      if (d.lang === lang && this._descAcceptability(description, d.refsetIdx) === K.preferred) tags.push(d.tag);
+    }
+    return tags;
+  }
+
+  // Where a description comes in the edition's display language reference sets
+  // (_displayRefsetOrder): the position of the first one that marks it
+  // Preferred, or Infinity if none does.
+  _displayRefsetRank(description) {
+    const K = this._displayConstants();
+    const order = this._displayRefsetOrder();
+    for (let i = 0; i < order.length; i++) {
+      if (this._descAcceptability(description, order[i]) === K.preferred) return i;
+    }
+    return Infinity;
   }
 
   // True if the description is a synonym marked Preferred (900000000000548007)
@@ -551,10 +682,12 @@ class SnomedServices {
   // term as en-US puts it in an IG's English display column and makes the real
   // French designation look like a duplicate.
   //
-  // Returns {term, lang} - lang is a language code, or null when no description
-  // could be read.
+  // Returns {term, lang, dialect} - lang is a language code, or null when no
+  // description could be read; dialect is the tag ('en-US', 'en-GB') of the
+  // display language reference set the term is Preferred in, or null when the
+  // term was not chosen by one (the fallbacks) or the set is not a known dialect.
   getDisplayNameEx(reference = 0) {
-    const none = { term: '', lang: null };
+    const none = { term: '', lang: null, dialect: null };
     try {
       const concept = this.concepts.getConcept(reference);
       const descriptionsRef = concept.descriptions;
@@ -565,10 +698,15 @@ class SnomedServices {
 
       const descriptionIndices = this.refs.getReferences(descriptionsRef);
       const K = this._displayConstants();
-      const pick = (description) => ({
-        term: this.strings.getEntry(description.iDesc).trim(),
-        lang: SCT_LANGUAGE_CODES[description.lang] || 'en'
-      });
+      const pick = (description, refsetIdx = -1) => {
+        const lang = SCT_LANGUAGE_CODES[description.lang] || 'en';
+        const dialect = refsetIdx >= 0 ? this._dialectOfRefset(refsetIdx) : null;
+        return {
+          term: this.strings.getEntry(description.iDesc).trim(),
+          lang,
+          dialect: dialect && dialect.startsWith(lang + '-') ? dialect : null
+        };
+      };
 
       // 1. Preferred synonym in the edition's default display refset(s), tried
       //    in priority order. This is what disambiguates dialects: on the
@@ -581,7 +719,7 @@ class SnomedServices {
           const description = this.descriptions.getDescription(descIndex);
           if (!description.active || description.kind !== K.synonym) continue;
           if (this._descAcceptability(description, refsetIdx) === K.preferred) {
-            return pick(description);
+            return pick(description, refsetIdx);
           }
         }
       }
@@ -924,14 +1062,28 @@ class SnomedServices {
   // members. Members are kept as reference set member records ({ref}), which is what every
   // consumer of set.members reads, so a plain concept is wrapped the same way; and each
   // concept appears once, however many times it is named or reached.
+  //
+  // A big reference set (tx.fhir.org, 2026-11: $expand of
+  // ?fhir_vs=refset/900000000000497000 with count=3 stopped the server for 3s, making the
+  // records of every one of its members to show 3) is read as refs only (getMemberRefs), and
+  // what it comes to is kept (refSetInCache) for the next request. The members array is shared
+  // between the filters that use it: not to be changed
   filterIn(idList) {
     const result = new SnomedFilterContext();
+    const cached = this.#refSetInCache.get(idList);
+    if (cached) {
+      // most recently used last
+      this.#refSetInCache.delete(idList);
+      this.#refSetInCache.set(idList, cached);
+      result.members = cached;
+      return result;
+    }
     const members = [];
     const seen = new Set();
-    const add = (member) => {
-      if (!seen.has(member.ref)) {
-        seen.add(member.ref);
-        members.push(member);
+    const add = (ref) => {
+      if (!seen.has(ref)) {
+        seen.add(ref);
+        members.push({ ref });
       }
     };
     for (let id of idList.split(',')) {
@@ -947,15 +1099,37 @@ class SnomedServices {
 
       const refSetIndex = this.getConceptRefSet(conceptResult.index, false);
       if (refSetIndex === 0) {
-        add({ ref: conceptResult.index });
+        add(conceptResult.index);
       } else {
-        for (const member of this.refSetMembers.getMembers(refSetIndex) || []) {
-          add(member);
+        for (const ref of this.refSetMembers.getMemberRefs(refSetIndex)) {
+          add(ref);
         }
       }
     }
     result.members = members;
+    this.#rememberRefSetIn(idList, members);
     return result;
+  }
+
+  // filterIn results kept: the big ones only (a small one is quickly made again), at most
+  // REF_SET_IN_CACHE_MEMBERS members in all, the least recently used going first
+  static REF_SET_IN_CACHE_MIN = 10000;
+  static REF_SET_IN_CACHE_MEMBERS = 2000000;
+  #refSetInCache = new Map();
+  #refSetInCacheSize = 0;
+
+  #rememberRefSetIn(idList, members) {
+    const max = SnomedServices.REF_SET_IN_CACHE_MEMBERS;
+    if (members.length < SnomedServices.REF_SET_IN_CACHE_MIN || members.length > max) {
+      return;
+    }
+    while (this.#refSetInCacheSize + members.length > max && this.#refSetInCache.size > 0) {
+      const [oldest, gone] = this.#refSetInCache.entries().next().value;
+      this.#refSetInCache.delete(oldest);
+      this.#refSetInCacheSize -= gone.length;
+    }
+    this.#refSetInCache.set(idList, members);
+    this.#refSetInCacheSize += members.length;
   }
 
   filterInactive(state) {
@@ -1480,17 +1654,25 @@ class SnomedServices {
       if (membersRef === 0 || membersRef === 0xFFFFFFFF) {
         continue; // a reference set with no members
       }
-      const memberList = this.refSetMembers.getMembers(membersRef) || [];
+      // the members to look at: those an "=" on a field picks (from the field's index: see
+      // _eclMemberIndex), or all of them
+      const indexed = memberFilters ? this._eclIndexedCandidates(membersRef, refSet, memberFilters) : null;
+      const memberList = indexed ? indexed.candidates : (this.refSetMembers.getMembers(membersRef) || []);
       // A reference set whose members are descriptions (a language reference
       // set, say) has no concept members to return. When it was named
       // explicitly, say so rather than answering with an empty set, which would
       // read as "no members". When it merely falls inside a computed operand
       // (^ *, ^ (< 900000000000455006)) it contributes nothing and the rest of
       // the operand still counts.
-      if (explicit && memberList.length > 0 && !memberList.some(m => m.kind === 0)) {
+      const hasConcepts = indexed ? indexed.hasConcepts : memberList.some(m => m.kind === 0);
+      const any = indexed ? indexed.size > 0 : memberList.length > 0;
+      if (explicit && any && !hasConcepts) {
         throw new Error(`The members of reference set ${this.concepts.getConceptId(refsetIdx)} are descriptions, not concepts, so ^ cannot be evaluated for it`);
       }
       for (const m of memberList) {
+        // a big reference set, filtered member by member, lets other requests run as it goes
+        // (tx.fhir.org, 2026-11: the ICD-10 map, 447562003, held the server for 70s)
+        if (this._eclTick(opContext, 'ecl:memberOf')) await opContext.checkAndYield('ecl:memberOf');
         // Concept referenced components only (kind 0). Description/other members
         // are excluded, which also prevents the no-component sentinel (0xFFFFFFFF)
         // from leaking in. The referenced concept may itself be INACTIVE and is
@@ -1854,6 +2036,12 @@ class SnomedServices {
     }
     const prepared = [];
     for (const f of filters) {
+      if ((f.valueType === 'string' || f.valueType === 'time') && (f.operator === '=' || f.operator === '!=') && Array.isArray(f.values)) {
+        // = and != against a list are looked up, not compared one by one: a filter can list
+        // thousands of codes (mapTarget = ("A00" "A00.0" ...)), and every member is checked
+        prepared.push({ ...f, valueSet: new Set(f.values.map(v => String(v).normalize('NFC'))) });
+        continue;
+      }
       if (f.valueType !== 'expression') {
         prepared.push(f);
         continue;
@@ -1925,14 +2113,16 @@ class SnomedServices {
             if (fv.type !== 'string') {
               throw new Error(`Reference set field ${f.field} is not a string field`);
             }
-            ok = this._eclCompareValues(fv.value, f.operator, f.values, (a, b) => a.localeCompare(b));
+            ok = f.valueSet ? f.valueSet.has(fv.value.normalize('NFC')) === (f.operator === '=')
+              : this._eclCompareValues(fv.value, f.operator, f.values, (a, b) => a.localeCompare(b));
             break;
           }
           case 'time': {
             if (fv.type !== 'string') {
               throw new Error(`Reference set field ${f.field} is not a time field`);
             }
-            ok = this._eclCompareValues(fv.value, f.operator, f.values, (a, b) => a.localeCompare(b));
+            ok = f.valueSet ? f.valueSet.has(fv.value.normalize('NFC')) === (f.operator === '=')
+              : this._eclCompareValues(fv.value, f.operator, f.values, (a, b) => a.localeCompare(b));
             break;
           }
           case 'boolean': {
@@ -1980,8 +2170,7 @@ class SnomedServices {
     if (!refSet.fieldNames) {
       return undefined;
     }
-    const names = this.refs.getReferences(refSet.fieldNames) || [];
-    const idx = names.findIndex(n => this.strings.getEntry(n).trim().toLowerCase() === fieldName.toLowerCase());
+    const idx = this._eclFieldPosition(refSet, fieldName);
     if (idx < 0) {
       return undefined;
     }
@@ -1999,6 +2188,125 @@ class SnomedServices {
       default: return null;
     }
   };
+
+  /**
+   * Where a named field is among a reference set's additional fields (-1: it isn't one).
+   * Looked up once for each reference set and name: it was looked up for every member
+   */
+  _eclFieldPosition = function (refSet, fieldName) {
+    const key = `${refSet.fieldNames}|${fieldName.toLowerCase()}`;
+    let idx = this.#eclFieldPositions.get(key);
+    if (idx === undefined) {
+      const names = this.refs.getReferences(refSet.fieldNames) || [];
+      idx = names.findIndex(n => this.strings.getEntry(n).trim().toLowerCase() === fieldName.toLowerCase());
+      this.#eclFieldPositions.set(key, idx);
+    }
+    return idx;
+  };
+
+  #eclFieldPositions = new Map();
+
+  /**
+   * For the member filters of ^ on one reference set: when one of them is an = on a string or
+   * integer field (mapTarget = "R10.4", mapGroup = #1), the members it picks, from the index of
+   * that field (_eclMemberIndex), as {candidates, size, hasConcepts}; the other filters are still
+   * checked on each. null when there is no such filter, or the field isn't one the reference set
+   * has (then every member is looked at, and the filter says what's wrong). An ECL that asks
+   * about one map target after another (tx.fhir.org, 2026-11: hundreds, ORed) then looks at a
+   * few members each time, instead of all of them
+   */
+  _eclIndexedCandidates = function (membersRef, refSet, filters) {
+    const f = filters.find(x => x.operator === '=' && (x.valueType === 'string' || x.valueType === 'numeric')
+      && !['active', 'effectivetime', 'moduleid'].includes(x.field.toLowerCase()));
+    if (!f || !refSet.fieldNames || this._eclFieldPosition(refSet, f.field) < 0) {
+      return null;
+    }
+    const index = this._eclMemberIndex(membersRef, refSet, f.field);
+    if (index.wrongType(f.valueType)) {
+      return null; // (every member is looked at, and the filter says it's the wrong type)
+    }
+    const keys = f.valueType === 'string' ? [...(f.valueSet || f.values.map(v => String(v).normalize('NFC')))] : [Number(f.value)];
+    const positions = [];
+    for (const k of keys) {
+      const ps = index.byValue.get(k);
+      if (ps) {
+        for (const p of ps) {
+          positions.push(p);
+        }
+      }
+    }
+    // in the reference set's own order, as when every member is looked at; each member's record
+    // is made only now, for the few the index picked
+    positions.sort((a, b) => a - b);
+    const candidates = positions.map(p => this.refSetMembers.getMember(membersRef, p));
+    return { candidates, size: index.size, hasConcepts: index.hasConcepts };
+  };
+
+  /**
+   * A reference set's members by the value of one of their fields (string or integer):
+   * {byValue: Map(value -> Uint32Array of the members' positions in the reference set), size,
+   * hasConcepts, types, wrongType(valueType)}. Only positions are kept - 4 bytes a member, plus
+   * the map - not member records: those are made for the members an ECL picks. Made once, reading
+   * the members in place, and kept (MEMBER_INDEX_MAX members in all, the least recently used
+   * going first)
+   */
+  _eclMemberIndex = function (membersRef, refSet, fieldName) {
+    const key = `${membersRef}|${fieldName.toLowerCase()}`;
+    let index = this.#eclMemberIndexes.get(key);
+    if (index) {
+      this.#eclMemberIndexes.delete(key);
+      this.#eclMemberIndexes.set(key, index);
+      return index;
+    }
+    const { kinds, values } = this.refSetMembers.getMemberKindsAndValues(membersRef);
+    const lists = new Map();
+    const types = new Set();
+    let hasConcepts = false;
+    const row = { values: 0 };
+    for (let i = 0; i < values.length; i++) {
+      if (kinds[i] === 0) {
+        hasConcepts = true;
+      }
+      row.values = values[i];
+      const fv = this._eclMemberFieldValue(row, refSet, fieldName);
+      if (!fv) {
+        continue;
+      }
+      types.add(fv.type);
+      const k = fv.type === 'string' ? fv.value.normalize('NFC') : fv.value;
+      const list = lists.get(k);
+      if (list) {
+        list.push(i);
+      } else {
+        lists.set(k, [i]);
+      }
+    }
+    const byValue = new Map();
+    for (const [k, list] of lists) {
+      byValue.set(k, Uint32Array.from(list));
+    }
+    index = {
+      byValue, size: values.length, hasConcepts, types,
+      // a field of another type: the filter is checked member by member, and says so
+      wrongType: (valueType) => [...types].some(t => t !== (valueType === 'string' ? 'string' : 'integer'))
+    };
+    const max = SnomedServices.MEMBER_INDEX_MAX;
+    if (values.length <= max) {
+      while (this.#eclMemberIndexSize + values.length > max && this.#eclMemberIndexes.size > 0) {
+        const [oldest, gone] = this.#eclMemberIndexes.entries().next().value;
+        this.#eclMemberIndexes.delete(oldest);
+        this.#eclMemberIndexSize -= gone.size;
+      }
+      this.#eclMemberIndexes.set(key, index);
+      this.#eclMemberIndexSize += values.length;
+    }
+    return index;
+  };
+
+  // (positions, about 4 bytes each with the map: some tens of MB at most)
+  static MEMBER_INDEX_MAX = 5000000;
+  #eclMemberIndexes = new Map();
+  #eclMemberIndexSize = 0;
 
   /**
    * Stored SNOMED dates are days since the Pascal TDateTime epoch (1899-12-30);
@@ -2958,6 +3266,35 @@ class SnomedProvider extends BaseCSServices {
     return excludeInactive ? this.sct.activeConceptCount() : this.sct.totalCount;
   }
 
+  /**
+   * The provider pages one compose itself (processSelection): all of SNOMED CT, with no filters
+   */
+  handlesSelecting() {
+    return true;
+  }
+
+  /**
+   * A compose that is the whole code system - one include, no filters, nothing excluded: the page
+   * asked for is a slice of the walk the expansion would make (SnomedServices.wholeWalkOrder), so
+   * a deep page costs no more than the first. Anything else is declined (null), and goes through
+   * the usual path. The total is the walk's length, as the usual path's is
+   */
+  async processSelection(params, includes, excludes, excludeInactive, offset, count) {
+    if (includes.length !== 1 || (excludes || []).length > 0 || (includes[0].filter || []).length > 0
+        || includes[0].concept || (params && params.excludeNotForUI) || count === 0) {
+      // (count=0 is answered by counting, on the usual path)
+      return null;
+    }
+    const order = await this.sct.wholeWalkOrder(this.opContext && typeof this.opContext.checkAndYield === 'function'
+      ? () => this.opContext.checkAndYield('snomed:walk') : undefined);
+    const start = Math.max(offset, 0);
+    const end = count < 0 ? order.length : Math.min(order.length, start + count);
+    const set = new SnomedFilterContext();
+    set.descendants = start < end ? Array.from(order.subarray(start, end)) : [];
+    // a grammar: the expansion is marked unclosed, as the usual path marks it
+    return { sets: [set], total: order.length, notClosed: this.isNotClosed() };
+  }
+
   contentMode() {
     return CodeSystemContentMode.Complete;
   }
@@ -3092,7 +3429,17 @@ class SnomedProvider extends BaseCSServices {
               // The edition-default display is also added as the display
               // designation (which the expand worker selects for `display` when
               // no language was asked for, and skips from the emitted list).
-              const fsns = new Map(), prefSyns = new Map();
+              //
+              // Which preferred synonym stands for a language is decided as the
+              // display is: the one Preferred in the edition's display language
+              // reference set, before one Preferred only in another (the
+              // International edition has a US and a GB preferred term for
+              // "tumor"/"tumour" concepts, both in language 'en'; taking the
+              // first one stored gave displayLanguage=en a mix of the two
+              // dialects across one expansion). The preferred term of each
+              // other dialect is added under that dialect's own tag when it is a
+              // different term, so that displayLanguage=en-GB finds it.
+              const fsns = new Map(), prefSyns = new Map(), dialectSyns = new Map();
               for (const descIndex of descriptionIndices) {
                 const description = this.sct.descriptions.getDescription(descIndex);
                 if (!description.active) continue;
@@ -3103,7 +3450,12 @@ class SnomedProvider extends BaseCSServices {
                 if (description.kind === K.fsn) {
                   if (!fsns.has(langCode)) fsns.set(langCode, { langCode, use, term });
                 } else if (this.sct._synonymIsPreferred(description)) {
-                  if (!prefSyns.has(langCode)) prefSyns.set(langCode, { langCode, use, term });
+                  const rank = this.sct._displayRefsetRank(description);
+                  const cur = prefSyns.get(langCode);
+                  if (!cur || rank < cur.rank) prefSyns.set(langCode, { langCode, use, term, rank });
+                  for (const tag of this.sct._preferredDialects(description)) {
+                    if (!dialectSyns.has(tag)) dialectSyns.set(tag, { langCode, tag, use, term });
+                  }
                 }
               }
               // Tagged with the language the term is actually in, not a
@@ -3112,9 +3464,11 @@ class SnomedProvider extends BaseCSServices {
               // is what puts it in an IG's English display column and makes the
               // real French designation look like a duplicate of it. English
               // stays 'en-US' (the term comes from the US English language
-              // reference set), so nothing changes for English editions.
+              // reference set), so nothing changes for English editions - other
+              // than those whose display comes from another English dialect's
+              // reference set (the UK editions: GB English), which say so.
               const display = this.sct.getDisplayNameEx(ctxt.getReference());
-              const displayLang = (!display.lang || display.lang === 'en') ? 'en-US' : display.lang;
+              const displayLang = display.dialect || ((!display.lang || display.lang === 'en') ? 'en-US' : display.lang);
               if (display.term) displays.addDesignation(true, 'active', displayLang, null, display.term);
               // FSNs before synonyms, matching the designation order the published
               // tx-ecosystem expectations were written against (sct/expand-inactive).
@@ -3123,6 +3477,9 @@ class SnomedProvider extends BaseCSServices {
               // above the FSN - not by the order they are emitted in.
               for (const d of fsns.values()) displays.addDesignation(false, 'active', d.langCode, d.use, d.term);
               for (const d of prefSyns.values()) displays.addDesignation(false, 'active', d.langCode, d.use, d.term);
+              for (const d of dialectSyns.values()) {
+                if (d.term !== prefSyns.get(d.langCode).term) displays.addDesignation(false, 'active', d.tag, d.use, d.term);
+              }
             } else {
               // $lookup: emit every description. Order matters only for the
               // display: a request with no displayLanguage takes the first
@@ -3132,28 +3489,48 @@ class SnomedProvider extends BaseCSServices {
               // keeps that pick in one language - otherwise a national edition
               // answers $lookup in French for one concept and Dutch for the
               // next, depending on description storage order.
+              //
+              // The first preferred synonym of a language in this order stands for
+              // the language, as in $expand. Another preferred synonym in the same
+              // language is the preferred term of a different dialect (on the
+              // International edition, the GB English one where it differs from
+              // the US one), and is reported in that dialect ('en-GB') rather than
+              // the bare language, so that a request for en-GB gets it as the
+              // display. A language with one preferred term is reported as before.
               const K2 = this.sct._displayConstants();
               const displayRefsets = this.sct._displayRefsetOrder();
-              // Buckets: 0 = preferred in the edition's display refset, 1 =
-              // preferred in some other language refset, 2 = everything else
-              // (FSNs and acceptable synonyms, left in their original order -
+              // Buckets: preferred in one of the edition's display refsets (in
+              // their order, so that an edition whose display is US English then
+              // GB English lists the US term first, as its display is chosen);
+              // then preferred in some other language refset; then everything
+              // else (FSNs and acceptable synonyms, left in their original order -
               // Array.sort is stable, so nothing else about the output moves).
+              const otherPreferred = displayRefsets.length;
               const rank = (description) => {
-                if (description.kind !== K2.synonym) return 2;
-                for (const refsetIdx of displayRefsets) {
-                  if (this.sct._descAcceptability(description, refsetIdx) === K2.preferred) return 0;
-                }
-                return this.sct._synonymIsPreferred(description) ? 1 : 2;
+                if (description.kind !== K2.synonym) return otherPreferred + 1;
+                const r = this.sct._displayRefsetRank(description);
+                if (r < otherPreferred) return r;
+                return this.sct._synonymIsPreferred(description) ? otherPreferred : otherPreferred + 1;
               };
               const orderedIndices = descriptionIndices.slice().sort((a, b) => {
                 const da = this.sct.descriptions.getDescription(a);
                 const db = this.sct.descriptions.getDescription(b);
                 return rank(da) - rank(db);
               });
+              const languageTerms = new Map();   // language -> dialects of the synonym that stands for it
               for (const descIndex of orderedIndices) {
                 const description = this.sct.descriptions.getDescription(descIndex);
                 const term = this.sct.strings.getEntry(description.iDesc).trim();
-                const langCode = this.getLanguageCode(description.lang);
+                let langCode = this.getLanguageCode(description.lang);
+                if (description.active && rank(description) <= otherPreferred) {
+                  const dialects = this.sct._preferredDialects(description);
+                  const taken = languageTerms.get(langCode);
+                  if (!taken) {
+                    languageTerms.set(langCode, dialects);
+                  } else {
+                    langCode = dialects.find((tag) => !taken.includes(tag)) || langCode;
+                  }
+                }
                 const kind = this.sct.concepts.getConcept(description.kind);
                 const kid = String(kind.identity);
                 const kdesc = this.sct.getDisplayName(description.kind);
@@ -4770,9 +5147,10 @@ class SnomedServicesFactory extends CodeSystemFactoryProvider {
     if (id === '?fhir_vs=refset') {
       // List of all reference sets
       const concepts = [];
-      for (let i = 0; i < this.refSetIndex.count; i++) {
-        const code = this.refSetIndex.getReferenceSetCode(i);
-        concepts.push({code: this.getConceptId(code)});
+      const sct = this.snomedServices;
+      for (let i = 0; i < sct.refSetIndex.count(); i++) {
+        const refSet = sct.refSetIndex.getReferenceSet(i);
+        concepts.push({code: String(sct.concepts.getConceptId(refSet.definition))});
       }
       return {
         resourceType: 'ValueSet',
@@ -4946,14 +5324,15 @@ class SnomedServicesFactory extends CodeSystemFactoryProvider {
   }
 
   id() {
+    let prefix = "";
     let match = this.version().match(/^http:\/\/snomed\.info\/sct\/(\d+)(?:\/version\/(\d{8}))?$/);
     if (!match) {
       match = this.version().match(/^http:\/\/snomed\.info\/xsct\/(\d+)(?:\/version\/(\d{8}))?$/);
       if (match) {
-        match = "x"+match;
+        prefix = "x";
       }
     }
-    return match && match[1] && match[2] ? "SCT-"+match[1]+"-"+match[2] : null;
+    return match && match[1] && match[2] ? prefix+"SCT-"+match[1]+"-"+match[2] : null;
   }
 
   describeVersion(version) {
@@ -5169,5 +5548,6 @@ module.exports = {
   SnomedExpressionContext,
   SnomedServices,
   SnomedFilterContext,
-  SnomedProviderContextKind
+  SnomedProviderContextKind,
+  LANGUAGE_REFSET_DIALECTS
 };

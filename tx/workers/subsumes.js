@@ -92,7 +92,7 @@ class SubsumesWorker extends TerminologyWorker {
     // was invisible. On a GET parseParameters turns the query string into the same Parameters
     // shape, and the cache-id comes off the operation context
     const params = new Parameters(this.parseParameters(req));
-    this.setupAdditionalResources(params.jsonObj);
+    await this.setupAdditionalResources(params.jsonObj);
     const txp = new TxParameters(this.opContext.i18n.languageDefinitions, this.opContext.i18n);
     txp.readParams(params.jsonObj);
 
@@ -169,7 +169,7 @@ class SubsumesWorker extends TerminologyWorker {
 
     // See handleTypeLevelSubsumes: parse first, so a GET reaches the cache-id handling too
     const params = new Parameters(this.parseParameters(req));
-    this.setupAdditionalResources(params.jsonObj);
+    await this.setupAdditionalResources(params.jsonObj);
     const txp = new TxParameters(this.opContext.i18n.languageDefinitions, this.opContext.i18n);
     txp.readParams(params.jsonObj);
 
@@ -216,13 +216,16 @@ class SubsumesWorker extends TerminologyWorker {
    */
   parseParameters(req) {
     // Check if body is a Parameters resource
+    let result;
     if (req.body && req.body.resourceType === 'Parameters') {
-      return req.body;
+      result = req.body;
+    } else {
+      // Parse from query params or form body and convert to Parameters resource
+      const params = req.method === 'POST' ? req.body : req.query;
+      result = this.simpleParamsToParametersResource(params);
     }
-
-    // Parse from query params or form body and convert to Parameters resource
-    const params = req.method === 'POST' ? req.body : req.query;
-    return this.simpleParamsToParametersResource(params);
+    this.addHttpParams(req, result);
+    return result;
   }
 
   /**
@@ -303,13 +306,15 @@ class SubsumesWorker extends TerminologyWorker {
       throw this.unknownCodeIssue(csProvider, codingB.code, names[1], locateB ? locateB.message : null, txp);
     }
 
-    let equal = false;
-    if (csProvider.isCaseSensitive()) {
-      equal = codingA.code == codingB.code;
-    } else {
-      equal = codingA.code === codingB.code;
+    // the same code if it is spelt the same, or it is the same concept: in a code system that
+    // isn't case sensitive, alpha and Alpha (#434); BCP 47 and media types also have one form
+    // for codes written in several
+    let equal = codingA.code === codingB.code;
+    if (!equal) {
+      const codeA = await csProvider.code(locateA.context);
+      const codeB = await csProvider.code(locateB.context);
+      equal = !!codeA && codeA === codeB;
     }
-    equal = equal || locateA == locateB;
 
     // Determine the subsumption relationship
     let outcome = equal ? 'equivalent' : await csProvider.subsumesTest(codingA.code, codingB.code);

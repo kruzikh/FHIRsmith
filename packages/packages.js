@@ -6,24 +6,22 @@
 
 const express = require('express');
 const sqlite3 = require('sqlite3').verbose();
-const { SqlitePool } = require('../library/sqlite-pool');
+const { SqlitePool } = require('../library/sql/sqlite-pool');
 const cron = require('node-cron');
 const path = require('path');
 const fs = require('fs');
 const PackageCrawler = require('./package-crawler.js');
-const htmlServer = require('../library/html-server');
-const folders = require('../library/folder-setup');
+const htmlServer = require('../library/html/html-server');
+const folders = require('../library/server/folder-setup');
 const escape = require('escape-html');
-const Logger = require('../library/logger');
-const {validateParameter, Utilities} = require("../library/utilities");
-const {describeCron} = require("../library/cron-utilities");
-const {tokenMatches, tokenConfigured} = require("../library/request-token");
-const { guarded } = require('../library/sqlite-utilities');
+const Logger = require('../library/server/logger');
+const {validateParameter, Utilities} = require("../library/utils/utilities");
+const {describeCron} = require("../library/utils/cron-utilities");
+const auth = require('../library/security/auth');
+const { guarded } = require('../library/sql/sqlite-utilities');
 const pckLog = Logger.getInstance().child({ module: 'packages' });
 const packagesOpenApi = require('./openapi');
 const rateLimit = require('express-rate-limit');
-const { runNpmCheck, makeGetter } = require('./npm-check');
-const npmCheckPage = require('./npm-check-page');
 const { FeedCheck } = require('./feed-check');
 const feedCheckPage = require('./feed-check-page');
 const crypto = require('crypto');
@@ -83,29 +81,12 @@ const BROKEN_PARAMS = {
 };
 
 // Path parameter rules for GET /:id/:version (also published in openapi.yaml).
+// How long download counts are gathered before they are written (see countDownload)
+const DOWNLOAD_COUNT_FLUSH_MS = 30000;
 const PACKAGE_ID_PATTERN = /^(@[a-z0-9._-]+\/)?[a-zA-Z0-9._-]+$/;
 const PACKAGE_ID_MAX_LENGTH = 100;
 const PACKAGE_VERSION_PATTERN = /^[a-zA-Z0-9._-]+$/;
 const PACKAGE_VERSION_MAX_LENGTH = 50;
-
-// GET /npm-check: run the npm registry protocol checks against a registry (also in openapi.yaml)
-const NPM_CHECK_PARAMS = {
-  registry: { maxLength: 500, pattern: /^https?:\/\/[^\s<>"'`]+$/ },
-  package: { maxLength: PACKAGE_ID_MAX_LENGTH, pattern: PACKAGE_ID_PATTERN },
-  version: { maxLength: PACKAGE_VERSION_MAX_LENGTH, pattern: PACKAGE_VERSION_PATTERN }
-};
-
-// npm-check defaults; all can be set under modules.packages.npmCheck in the config
-const NPM_CHECK_DEFAULTS = {
-  enabled: true,
-  maxConcurrentRuns: 2, // across all users; more get a 503
-  runsPerWindow: 10, // per client IP, per 10 minutes
-  requestTimeout: 30000, // ms, per request the checks make
-  maxDownloadMB: 50, // per response, so for the tarball
-  // the npm registry itself, checked once a day so the page can show the checks still hold
-  control: { registry: 'https://registry.npmjs.org', package: 'fhirpath', version: '3.15.0' }
-};
-const NPM_CHECK_CONTROL_MAX_AGE = 24 * 60 * 60 * 1000;
 
 // GET /feed-check: check a package feed as the crawler reads it, storing nothing (also in openapi.yaml)
 const FEED_CHECK_PARAMS = {
@@ -200,6 +181,10 @@ class PackagesModule {
     this.config = null;
     this.db = null;
     this.readers = null; // the read connections (openReaders)
+    this.countsDb = null; // the connection download counts are written through (openCountsConnection)
+    this.pendingDownloads = new Map(); // PackageVersionKey -> downloads not yet written
+    this.downloadFlushTimer = null;
+    this.downloadFlush = null; // the flush under way
     this.crawlerJob = null;
     this.crawler = null;
     this.lastRunTime = null;
@@ -743,11 +728,8 @@ class PackagesModule {
     content += '<div class="card-body">';
     content += '<p><a href="/packages/search" class="btn btn-primary mb-2">Search Packages</a></p>';
     content += '<p><a href="/packages/log" class="btn btn-secondary mb-2">View Crawler Log</a></p>';
-    if (this.npmCheckConfig().enabled) {
-      content += '<p><a href="/packages/npm-check" class="btn btn-secondary mb-2">Check an npm Registry</a></p>';
-    }
-    if (this.config.crawler.enabled) {
-      content += '<p><button onclick="triggerCrawl()" class="btn btn-warning mb-2">Manual Crawl</button></p>';
+    if (this.npmCheckAt) {
+      content += `<p><a href="${escape(this.npmCheckAt)}" class="btn btn-secondary mb-2">Check an npm Registry</a></p>`;
     }
     content += '</div>';
     content += '</div>';
@@ -759,6 +741,11 @@ class PackagesModule {
 
   async initialize(config) {
     this.config = config;
+    auth.defineModule('packages', { title: 'Packages', path: '/packages' });
+    auth.addAdminPage('packages', { label: 'Crawler', path: '/packages/log', description: 'the last crawl\'s log; start a crawl' });
+    if (this.config.crawlToken) {
+      pckLog.warn('modules.packages.crawlToken is no longer used: an administrator, logged in, starts a crawl on /packages/log');
+    }
 
     // Set default masterUrl if not configured
     if (!this.config.masterUrl) {
@@ -773,6 +760,7 @@ class PackagesModule {
     await this.dbRun(PACKAGE_DIST_TABLE);
     await this.dbRun(PACKAGE_SIGNATURES_TABLE);
     await this.openReaders();
+    await this.openCountsConnection();
 
     // Ensure mirror directory exists
     await this.ensureMirrorDirectory();
@@ -1002,7 +990,7 @@ class PackagesModule {
 
   /**
    * The connections the requests read through (this.reader). A connection runs one query at a
-   * time (library/sqlite-pool.js), and with one for everything, /id, /download (which reads the
+   * time (library/sql/sqlite-pool.js), and with one for everything, /id, /download (which reads the
    * tarball out of the database), the catalog and the crawler's writes all queued behind each
    * other. this.db stays the only one that writes; the readers are opened once the tables are
    * made, read-write but only read through (WAL: they don't wait for the writer, nor it for
@@ -1023,6 +1011,41 @@ class PackagesModule {
       pckLog.warn(`Unable to open the packages database's read connections, so it is read through the one connection: ${e.message}`);
       this.readers = null;
     }
+  }
+
+  /**
+   * The connection download counts are written through: one of their own, used for nothing else.
+   *
+   * Each download was two UPDATEs on this.db, as it happened - the connection the crawler writes
+   * through too. node-sqlite3 runs one statement at a time on a connection, and Database#run
+   * finalizes its statement on the main thread, which takes the connection's mutex: so when two
+   * downloads came together, or a download during the crawler's writes, the main thread waited
+   * for the other statement to end. And under IO pressure a write takes seconds (its commit, or a
+   * WAL checkpoint, or waiting out another writer's lock with busy_timeout). npm.fhir.org's event
+   * loop stalled for 3-4 s with no request in flight - the counts are written after the response
+   * has gone - and the main thread was waiting on a futex (2026-11-18).
+   *
+   * Now downloads are counted in memory, and written every DOWNLOAD_COUNT_FLUSH_MS in one
+   * transaction, as one exec (which runs entirely on a libuv thread), through this connection,
+   * which never has more than that one thing running.
+   */
+  async openCountsConnection() {
+    await new Promise((resolve) => {
+      const db = new sqlite3.Database(this.getDatabasePath(), sqlite3.OPEN_READWRITE, (err) => {
+        if (err) {
+          pckLog.warn(`Unable to open a connection for the download counts, so they go through the main connection: ${err.message}`);
+          resolve();
+          return;
+        }
+        db.exec('PRAGMA busy_timeout = 5000', (e) => {
+          if (e) {
+            pckLog.warn(`Unable to set up the connection for the download counts: ${e.message}`);
+          }
+          this.countsDb = db;
+          resolve();
+        });
+      });
+    });
   }
 
   /** What requests read through: the read connections, or the one connection without them */
@@ -1374,22 +1397,12 @@ class PackagesModule {
       }
     });
 
-    // GET /packages/npm-check - the npm registry protocol checks, against any registry
-    const npmCheckLimiter = rateLimit({
-      windowMs: 10 * 60 * 1000,
-      limit: () => this.npmCheckConfig().runsPerWindow,
-      skip: req => !req.query.registry, // only runs count, not the form
-      standardHeaders: true,
-      legacyHeaders: false,
-      message: {error: 'Too many npm registry checks from this address; try again in a few minutes'}
-    });
-    this.router.get('/npm-check', npmCheckLimiter, this.validateQueryParams(NPM_CHECK_PARAMS), async (req, res) => {
+    // GET /packages/npm-check - the npm registry protocol checks moved to the tester module:
+    // a browser goes there (with the form filled in as asked); anything else is told where
+    this.router.get('/npm-check', async (req, res) => {
       const start = Date.now();
       try {
-        await this.serveNpmCheck(req, res);
-      } catch (error) {
-        pckLog.error('Error in /packages/npm-check:', error);
-        res.status(500).json({error: 'Internal server error'});
+        this.serveNpmCheckMoved(req, res);
       } finally {
         this.stats.countRequest('npm-check', Date.now() - start);
       }
@@ -1525,7 +1538,9 @@ class PackagesModule {
       }
     });
 
-    this.router.get('/log', async (req, res) => {
+    // the session (library/security/auth), so the page can offer an administrator "Start a crawl"; rate
+    // limited for requests that bring a login
+    this.router.get('/log', rateLimit(auth.credentialLimits()), auth.session, auth.csrfIfLoggedIn, async (req, res) => {
       const start = Date.now();
       try {
         try {
@@ -1564,7 +1579,12 @@ class PackagesModule {
               htmlServer.loadTemplate('packages', templatePath);
             }
 
-            const content = this.buildLogPageContent(status, logData, summary);
+            const user = auth.currentUser(req);
+            const content = this.buildLogPageContent(status, logData, summary, {
+              isAdmin: !!(user && user.isAdmin), csrf: res.locals._csrf || '',
+              loginUrl: auth.loginUrl(req, req.originalUrl), message: typeof req.query.started === 'string' ? 'started' : null
+            });
+            res.setHeader('Cache-Control', 'no-store');
             const stats = await this.gatherPackageStatistics();
             stats.processingTime = Date.now() - startTime;
 
@@ -1759,42 +1779,33 @@ class PackagesModule {
       }
     });
 
-    // Manual crawler trigger. A crawl is a long, network-heavy job that anyone could
-    // otherwise start at will, so it is gated on a shared secret from the configuration
-    // (modules.packages.crawlToken), sent in the x-crawl-token header. With no token
-    // configured the endpoint is CLOSED - an administrative trigger that silently
-    // defaults to open is how a deployment ends up exposed without anything looking wrong.
-    this.router.post('/crawl', async (req, res) => {
-      const start = Date.now();
-      try {
-        if (!tokenConfigured(this.config.crawlToken)) {
-          // Say which of the two it is: the operator needs to know the endpoint is off
-          // because it was never configured, not that they typed the token wrongly.
-          res.status(403).json({ error: 'forbidden: no crawlToken is configured, so this endpoint is disabled' });
-          return;
-        }
-        if (!tokenMatches(this.config.crawlToken, req.headers['x-crawl-token'])) {
-          pckLog.warn('Rejected /crawl: missing or invalid x-crawl-token (from ' + req.ip + ')');
-          res.status(403).json({ error: 'forbidden: missing or invalid x-crawl-token' });
-          return;
-        }
+    // Start a crawl now: for the server's administrators, logged in, from the button on the log
+    // page (a form post: same origin, session, CSRF token). The crawl runs in the background, and
+    // the post goes back to the log page; while a crawl is running, another isn't started
+    this.router.post('/crawl', rateLimit(auth.credentialLimits()), auth.sameOrigin, auth.session, auth.form, auth.csrf,
+      auth.requireAdmin((req, res, status, message) => htmlServer.sendErrorResponse(res, 'packages', new Error(message), status)),
+      (req, res) => {
+        const start = Date.now();
         try {
-          await this.runCrawler();
-          res.json({
-            message: 'Crawler completed successfully',
-            timestamp: new Date().toISOString()
-          });
-          pckLog.info('Serve Crawler');
-        } catch (error) {
-          pckLog.error('Manual crawler failed:', error);
-          res.status(500).json({
-            error: 'Crawler failed',
-            message: error.message
-          });
+          if (this.crawlerRunning) {
+            res.redirect(303, '/packages/log');
+            return;
+          }
+          pckLog.info(`Crawl started by ${req.user.login}`);
+          // runCrawler logs its own failure, and keeps the log of the failed run for the log page
+          this.runCrawler().catch(() => {});
+          res.redirect(303, '/packages/log?started');
+        } finally {
+          this.stats.countRequest('crawl', Date.now() - start);
         }
-      } finally {
-        this.stats.countRequest('crawl', Date.now() - start);
+      });
+    // a form post with a missing or wrong CSRF token: lusca passes on an error, which is the
+    // poster's problem, not the server's
+    this.router.use('/crawl', (err, req, res, next) => {
+      if (err && typeof err.message === 'string' && err.message.startsWith('CSRF token')) {
+        return res.status(403).type('text/plain').send('The form has expired or did not come from this site - go back, reload the page and try again');
       }
+      next(err);
     });
 
     // Crawler statistics endpoint (existing)
@@ -2116,107 +2127,27 @@ class PackagesModule {
     });
   }
 
-  npmCheckConfig() {
-    const cfg = this.config?.npmCheck || {};
-    const control = cfg.control === false ? null : {...NPM_CHECK_DEFAULTS.control, ...(cfg.control || {})};
-    return {...NPM_CHECK_DEFAULTS, ...cfg, control};
-  }
-
-  // The HTTP client for the checks: the crawler's SSRF-guarded agents, a timeout and a size
-  // cap on every response. Loopback addresses are allowed, so the checks can run against this
-  // server itself; every other non-public address (the server's network, cloud metadata) is not.
-  npmCheckGetter() {
-    const cfg = this.npmCheckConfig();
-    return makeGetter({
-      ...this.crawler.guardedAgents({allowLoopback: true}),
-      timeout: cfg.requestTimeout,
-      maxBytes: cfg.maxDownloadMB * 1024 * 1024,
-      userAgent: 'FHIRsmith npm registry check (+https://github.com/HealthIntersections/FHIRsmith)'
-    });
-  }
-
-  // Runs the checks against the npm registry itself, at most once a day, in the background
-  refreshNpmCheckControl() {
-    const control = this.npmCheckConfig().control;
-    if (!control || this.npmCheckControlRunning) {
-      return;
-    }
-    if (this.npmCheckControlReport && Date.now() - Date.parse(this.npmCheckControlReport.finished) < NPM_CHECK_CONTROL_MAX_AGE) {
-      return;
-    }
-    this.npmCheckControlRunning = true;
-    runNpmCheck({registry: control.registry, pkg: control.package, version: control.version}, this.npmCheckGetter())
-      .then(report => {
-        this.npmCheckControlReport = report;
-        if (report.failed > 0) {
-          pckLog.warn(`npm-check: ${report.failed} checks fail against the control ${control.registry} - they may be out of date`);
-        }
-      })
-      .catch(error => pckLog.error('npm-check control run failed: ' + error.message))
-      .finally(() => {
-        this.npmCheckControlRunning = false;
-      });
-  }
-
-  async serveNpmCheck(req, res) {
+  /**
+   * /packages/npm-check: the npm registry checks are the tester module's now (npmCheckAt, set
+   * by the server when that module is on: /tester?kind=npm)
+   */
+  serveNpmCheckMoved(req, res) {
     const acceptsHtml = req.headers.accept && req.headers.accept.includes('text/html');
-    const cfg = this.npmCheckConfig();
-    const fail = (status, message) => {
-      if (acceptsHtml) {
-        return this.sendNpmCheckPage(res, status, `<div class="alert alert-danger">${escape(message)}</div>` +
-          npmCheckPage.renderForm({values: req.query, control: cfg.control, controlReport: this.npmCheckControlReport}));
-      }
-      return res.status(status).json({error: message});
-    };
-
-    if (!cfg.enabled) {
-      const message = 'The npm registry check is not enabled on this server';
-      return acceptsHtml ? this.sendNpmCheckPage(res, 404, `<div class="alert alert-info">${escape(message)}</div>`)
-        : res.status(404).json({error: message});
+    if (!this.npmCheckAt) {
+      return res.status(404).json({error: 'The npm registry check is not available on this server'});
     }
-    const {registry, package: pkg, version} = req.query;
-    if (!registry) {
-      if (acceptsHtml) {
-        this.refreshNpmCheckControl();
-        return this.sendNpmCheckPage(res, 200, npmCheckPage.renderForm({values: req.query, control: cfg.control, controlReport: this.npmCheckControlReport}));
-      }
-      return res.status(400).json({error: 'Parameter registry is required'});
-    }
-    // validateQueryParams already refuses a repeated parameter (which Express makes an array);
-    // checked again here so this handler doesn't depend on that
-    if (typeof registry !== 'string' || typeof pkg !== 'string' || typeof version !== 'string') {
-      return fail(400, 'The registry, package and version must each be given once');
-    }
-    if (!pkg || !version) {
-      return fail(400, 'Give the package and version to check, as well as the registry');
-    }
-    let url;
-    try {
-      url = new URL(registry);
-    } catch (e) {
-      return fail(400, `The registry URL isn't valid: ${registry}`);
-    }
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
-      return fail(400, 'The registry URL must be http(s), with no user name or password');
-    }
-    if ((this.npmChecksRunning || 0) >= cfg.maxConcurrentRuns) {
-      res.setHeader('Retry-After', '30');
-      return fail(503, 'This server is already running as many npm registry checks as it allows; try again in a minute');
-    }
-
-    this.npmChecksRunning = (this.npmChecksRunning || 0) + 1;
-    let report;
-    try {
-      report = await runNpmCheck({registry, pkg, version}, this.npmCheckGetter());
-    } finally {
-      this.npmChecksRunning--;
-    }
-    pckLog.info(`npm-check ${registry} ${pkg}#${version}: ${report.passed} passed, ${report.failed} failed`);
     if (acceptsHtml) {
-      this.refreshNpmCheckControl();
-      return this.sendNpmCheckPage(res, 200, npmCheckPage.renderReport({report, control: cfg.control, controlReport: this.npmCheckControlReport}));
+      const q = new URLSearchParams();
+      for (const [from, to] of [['registry', 'server'], ['package', 'package'], ['version', 'version']]) {
+        if (typeof req.query[from] === 'string' && req.query[from].length <= 500) {
+          q.set(to, req.query[from]);
+        }
+      }
+      const extra = q.toString();
+      return res.redirect(301, this.npmCheckAt + (extra ? (this.npmCheckAt.includes('?') ? '&' : '?') + extra : ''));
     }
-    res.json(report);
+    res.status(410).setHeader('Link', `<${this.npmCheckAt}>; rel="alternate"`);
+    return res.json({error: `The npm registry check is run from ${this.npmCheckAt} now, as a test run with a report`});
   }
 
   feedCheckConfig() {
@@ -2353,15 +2284,6 @@ class PackagesModule {
     res.send(htmlServer.renderPage('packages', 'Package Feed Check', content, stats));
   }
 
-  async sendNpmCheckPage(res, status, content) {
-    if (!htmlServer.hasTemplate('packages')) {
-      htmlServer.loadTemplate('packages', path.join(__dirname, 'packages-template.html'));
-    }
-    const stats = await this.gatherPackageStatistics();
-    res.status(status).setHeader('Content-Type', 'text/html');
-    res.send(htmlServer.renderPage('packages', 'npm Registry Check', content, stats));
-  }
-
   // GET /{id}/{version} is npm's version document when the request prefers JSON, and the
   // tarball otherwise - which is what FHIR clients have always got there. Preferring JSON
   // means ranking it above anything else the request accepts: a JSON type with a higher q
@@ -2448,7 +2370,7 @@ class PackagesModule {
         const redirectUrl = `${bucketUrl}${this.fixPrefix(id)}-${version}.tgz`;
         res.redirect(redirectUrl);
         // a download, though the bucket sends it (npm.fhir.org: all of them)
-        void this.incrementDownloadCounts(packageData.PackageVersionKey, id); // fire-and-forget; errors handled internally
+        this.incrementDownloadCounts(packageData.PackageVersionKey);
         return;
       }
 
@@ -2527,7 +2449,7 @@ class PackagesModule {
       // Update download counts after successful response
       // Do this asynchronously to not delay the response
       setImmediate(() => {
-        void this.incrementDownloadCounts(packageData.PackageVersionKey, id); // fire-and-forget; errors handled internally
+        this.incrementDownloadCounts(packageData.PackageVersionKey);
       });
 
     } catch (error) {
@@ -2536,35 +2458,71 @@ class PackagesModule {
     }
   }
 
-  async incrementDownloadCounts(packageVersionKey, packageId) {
+  /**
+   * Count a download (of a package version, by its PackageVersionKey). Counted in memory, and
+   * written every DOWNLOAD_COUNT_FLUSH_MS (see openCountsConnection), so the counts in the
+   * database lag by up to that long
+   */
+  incrementDownloadCounts(packageVersionKey) {
+    if (!Number.isInteger(packageVersionKey)) {
+      return;
+    }
+    this.pendingDownloads.set(packageVersionKey, (this.pendingDownloads.get(packageVersionKey) || 0) + 1);
+    this.scheduleDownloadFlush();
+  }
+
+  /** Write the download counts in DOWNLOAD_COUNT_FLUSH_MS, unless that is already arranged */
+  scheduleDownloadFlush() {
+    if (this.downloadFlushTimer || this.stopping) {
+      return;
+    }
+    this.downloadFlushTimer = setTimeout(() => {
+      this.downloadFlushTimer = null;
+      void this.flushDownloadCounts();
+    }, DOWNLOAD_COUNT_FLUSH_MS);
+    this.downloadFlushTimer.unref();
+  }
+
+  /**
+   * Write the downloads counted since the last time: one transaction, run as one exec (the
+   * statements are built here, from integers only). Counts that can't be written are kept for
+   * next time. Not critical: a failure is logged, never thrown
+   * @returns {Promise<void>}
+   */
+  async flushDownloadCounts() {
+    if (this.downloadFlush !== null) {
+      await this.downloadFlush;
+    }
+    if (this.pendingDownloads.size === 0) {
+      return;
+    }
+    const counts = this.pendingDownloads;
+    this.pendingDownloads = new Map();
+    const statements = ['BEGIN IMMEDIATE'];
+    for (const [key, n] of counts) {
+      statements.push(`UPDATE PackageVersions SET DownloadCount = DownloadCount + ${n} WHERE PackageVersionKey = ${key}`);
+      statements.push(`UPDATE Packages SET DownloadCount = DownloadCount + ${n} WHERE Id = (SELECT Id FROM PackageVersions WHERE PackageVersionKey = ${key})`);
+    }
+    statements.push('COMMIT');
+    const db = this.countsDb || this.db;
+    this.downloadFlush = new Promise((resolve) => {
+      db.exec(statements.join(';\n'), (err) => {
+        if (!err) {
+          resolve();
+          return;
+        }
+        pckLog.warn(`Unable to write the download counts (they are kept for next time): ${err.message}`);
+        for (const [key, n] of counts) {
+          this.pendingDownloads.set(key, (this.pendingDownloads.get(key) || 0) + n);
+        }
+        this.scheduleDownloadFlush();
+        db.exec('ROLLBACK', () => resolve());
+      });
+    });
     try {
-      // Update PackageVersions download count
-      await new Promise((resolve, reject) => {
-        this.db.run(
-          'UPDATE PackageVersions SET DownloadCount = DownloadCount + 1 WHERE PackageVersionKey = ?',
-          [packageVersionKey],
-          guarded(reject, (err) => {
-            if (err) reject(err);
-            else resolve();
-          })
-        );
-      });
-
-      // Update Packages download count
-      await new Promise((resolve, reject) => {
-        this.db.run(
-          'UPDATE Packages SET DownloadCount = DownloadCount + 1 WHERE Id = ?',
-          [packageId],
-          guarded(reject, (err) => {
-            if (err) reject(err);
-            else resolve();
-          })
-        );
-      });
-
-    } catch (error) {
-      pckLog.error('Error updating download counts:', error);
-      // Don't throw here - download counts are not critical
+      await this.downloadFlush;
+    } finally {
+      this.downloadFlush = null;
     }
   }
 
@@ -3385,7 +3343,7 @@ class PackagesModule {
    * downloads) and package versions newly indexed by the crawler in the period.
    */
   async dailyReport({since, now}) {
-    const {plural} = require('../library/daily-report');
+    const {plural} = require('../library/server/daily-report');
     const counts = this.stats.countsSince(since, now);
     const downloads = counts.operations.download || 0;
     const sentences = [`${plural(downloads, 'package')} ${downloads === 1 ? 'was' : 'were'} served (${plural(counts.total, 'request')} in all).`];
@@ -3413,6 +3371,18 @@ class PackagesModule {
     this.stopping = true;
     if (this.distBackfill) {
       await this.distBackfill;
+    }
+
+    // the downloads counted since the counts were last written
+    if (this.downloadFlushTimer) {
+      clearTimeout(this.downloadFlushTimer);
+      this.downloadFlushTimer = null;
+    }
+    await this.flushDownloadCounts();
+    if (this.countsDb) {
+      const countsDb = this.countsDb;
+      this.countsDb = null;
+      await new Promise((resolve) => countsDb.close(() => resolve()));
     }
 
     if (this.readers) {
@@ -3669,10 +3639,26 @@ class PackagesModule {
     return content;
   }
 
-  buildLogPageContent(status, logData, summary) {
+  /**
+   * @param {{isAdmin?: boolean, csrf?: string, loginUrl?: string, message?: string}} [page] who is
+   *   asking: an administrator gets "Start a crawl" (a form post to /packages/crawl)
+   */
+  buildLogPageContent(status, logData, summary, page = {}) {
     let content = '<div class="row mb-4">';
     content += '<div class="col-12">';
+    if (page.message === 'started') {
+      content += '<div class="alert alert-success">Crawl started</div>';
+    }
     content += `<div class="alert ${this.crawlerRunning ? 'alert-info' : 'alert-secondary'}">${escape(status)}</div>`;
+    if (page.isAdmin) {
+      if (!this.crawlerRunning) {
+        content += '<form method="post" action="/packages/crawl">' +
+          `<input type="hidden" name="_csrf" value="${escape(page.csrf || '')}"/>` +
+          '<button type="submit" class="btn btn-primary">Start a crawl</button></form>';
+      }
+    } else if (page.loginUrl) {
+      content += `<p><small>The server's administrators can start a crawl here: <a href="${escape(page.loginUrl)}">log in</a>.</small></p>`;
+    }
     content += '</div>';
     content += '</div>';
 
@@ -3726,9 +3712,6 @@ class PackagesModule {
       content += '<div class="alert alert-info">';
       content += '<h4>No Log Data Available</h4>';
       content += '<p>The crawler hasn\'t run yet or the log data is not available.</p>';
-      if (this.config.crawler.enabled) {
-        content += '<p><button onclick="triggerCrawl()" class="btn btn-primary">Start Manual Crawl</button></p>';
-      }
       content += '</div>';
     }
 
@@ -3892,7 +3875,7 @@ class PackagesModule {
   }
 }
 
-PackagesModule.QUERY_PARAMS = { search: SEARCH_PARAMS, v1Search: V1_SEARCH_PARAMS, updates: UPDATES_PARAMS, broken: BROKEN_PARAMS, npmCheck: NPM_CHECK_PARAMS };
+PackagesModule.QUERY_PARAMS = { search: SEARCH_PARAMS, v1Search: V1_SEARCH_PARAMS, updates: UPDATES_PARAMS, broken: BROKEN_PARAMS };
 PackagesModule.FHIR_RELEASE_VERSIONS = FHIR_RELEASE_VERSIONS;
 PackagesModule.PATH_PARAMS = {
   id: { maxLength: PACKAGE_ID_MAX_LENGTH, pattern: PACKAGE_ID_PATTERN },

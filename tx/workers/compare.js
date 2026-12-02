@@ -15,7 +15,7 @@ const { Issue, OperationOutcome, buildOperationOutcome, outcomeFromError } = req
 const ValueSet = require("../library/valueset");
 const {ValueSetExpander} = require("./expand");
 const {SearchFilterText} = require("../library/designations");
-const {ArrayMatcher} = require("../../library/utilities");
+const {ArrayMatcher} = require("../../library/utils/utilities");
 const {debugLog} = require("../operation-context");
 
 class CompareWorker extends TerminologyWorker {
@@ -91,7 +91,7 @@ class CompareWorker extends TerminologyWorker {
 
     let params = req.body;
     this.addHttpParams(req, params);
-    this.setupAdditionalResources(params);
+    await this.setupAdditionalResources(params);
     let txp = new TxParameters(this.opContext.i18n.languageDefinitions, this.opContext.i18n, false);
     txp.readParams(params);
     this.params = txp;
@@ -112,7 +112,7 @@ class CompareWorker extends TerminologyWorker {
 
     let params = req.body;
     this.addHttpParams(req, params);
-    this.setupAdditionalResources(params);
+    await this.setupAdditionalResources(params);
     let txp = new TxParameters(this.opContext.i18n.languageDefinitions, this.opContext.i18n, false);
     txp.readParams(params);
 

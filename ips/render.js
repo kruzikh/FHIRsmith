@@ -13,23 +13,25 @@
  * The one exception is the narrative view, which shows the document's own XHTML
  * (Composition.text.div and the sections' text.div): that is the point of the view, and
  * it is safe to show because every narrative in a document is checked for active content
- * (library/narrative-check) before the document is accepted.
+ * (library/fhir/narrative-check) before the document is accepted.
  *
  * @module ips/render
  */
 
 const escape = require('escape-html');
+const fhirJson = require('../library/fhir/fhir-json');
 const parse5 = require('parse5');
-const { checkNarrative } = require('../library/narrative-check');
-const { tokenConfigured } = require('../library/request-token');
+const { checkNarrative } = require('../library/fhir/narrative-check');
+const { tokenConfigured } = require('../library/security/request-token');
 const { STATUSES } = require('./search');
 const profiles = require('./profiles');
-const { terminologyOf, systemName, describeVersion, linkForSystem, linkForCode, isExternalSystem } = require('./terminology');
+const { terminologyOf, systemName, describeVersion, linkForSystem, linkForCode, isExternalSystem, SECTION_ORDER } = require('./terminology');
 const { issueSummary, checkOf, translationOf } = require('./pipeline');
 const { jurisdiction } = require('./jurisdictions');
 const { summaryOf, STEP_TIMINGS_SAMPLE } = require('./store');
 const { SNOMED_LINKABLE_EDITIONS, editionName } = require('../tx/sct/editions');
 const { nationalityText } = require('./nationality');
+const { markdownHtml, PATIENT_COMMENT_MAX } = require('./patient-comments');
 
 // the nations there is a flag for (static/assets/images/flags/{code}.svg); any other is the globe
 const FLAGS = new Set(['US', 'AU']);
@@ -43,7 +45,8 @@ function nationalityFlag(result) {
   return `<img class="ips-flag" src="${src}" alt="${escape(alt)}" title="${escape(title)}"/>`;
 }
 const { dateText } = require('./presenter');
-const { structureTree, flatten } = require('./structure');
+const { structureTree, flatten, recordedOf } = require('./structure');
+const { AGE_STYLE, documentDate, documentAgeMarker, relativeAgeMarker, noDateMarker } = require('./age');
 const scripts = require('./scripts');
 const assets = require('./assets');
 const { LOINC } = require('./editor-schema');
@@ -98,9 +101,20 @@ const STYLE = `
   .ips-switch a:last-child { border-radius: 0 3px 3px 0; }
   .ips-switch a.active { background: #5e35b1; border-color: #5e35b1; color: white; }
   .ips-doc-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+  .ips-doc-banner { display: flex; flex-wrap: wrap; gap: 6px 24px; align-items: center; background: #f5f5f5; border: 1px solid #ddd; border-radius: 4px; padding: 6px 12px; margin-bottom: 10px; }
+  .ips-doc-banner-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .ips-doc-banner-label { font-weight: bold; margin-right: 4px; }
+  .ips-doc-banner .btn { font-size: 90%; padding: 2px 10px; }
+  .ips-doc-banner a.btn { text-decoration: none; }
+  .ips-doc-banner-message { flex-basis: 100%; font-size: 90%; }
+  .ips-doc-banner .ips-sign { flex-basis: 100%; }
+  .ips-sign-choice { font-weight: normal; margin: 0 0 0 6px; }
+  .ips-sign-off { color: #777; }
+  .ips-doc-banner-message:empty { display: none; }
   .ips-doc-actions .btn { font-size: 90%; padding: 2px 10px; }
   .ips-nav.nav-tabs { margin-bottom: 14px; }
-  .ips-nav.nav-tabs > li > a { padding: 6px 14px; }
+  .ips-nav.nav-tabs > li > a { padding: 6px 9px; }
+  .ips-patient-comment { border: 1px solid #dee2e6; border-radius: 4px; padding: 8px 12px; margin-bottom: 6px; background-color: #fcfcf4; }
   .ips-explain { margin-top: 18px; padding-top: 8px; border-top: 1px solid #dee2e6; }
   .ips-filter { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; font-size: 85%; }
   .ips-filter input, .ips-filter select { font-size: 100%; padding: 1px 4px; height: auto; }
@@ -149,6 +163,7 @@ const STYLE = `
   .ips-pf-grid td.ips-pf-card { width: 7em; }
   .ips-pf-grid .ips-ed-input { width: 100%; box-sizing: border-box; }
   .ips-pf-pair { display: flex; gap: 4px; }
+  .ips-pf-checks { display: flex; flex-wrap: wrap; gap: 6px 20px; margin-top: 6px; } .ips-pf-check { font-weight: normal; margin: 0; white-space: nowrap; }
   .ips-pf-pair select { max-width: 13em; }
   .ips-pf-display { font-size: 85%; color: #555; margin-top: 2px; min-height: 1em; }
   .ips-pf-expr { font-family: monospace; font-size: 85%; color: #666; margin-top: 4px; word-break: break-all; }
@@ -159,7 +174,11 @@ const STYLE = `
   .ips-pf-rule td.ips-pf-actions { padding-top: 1px; padding-bottom: 1px; }
   .ips-pf-part-head { display: flex; align-items: baseline; gap: 12px; margin-top: 18px; }
   .ips-pf-part-head h4 { margin: 0 0 6px; }
-  .ips-pf-part-head .ips-pf-add { font-size: 80%; padding: 0 8px; line-height: 1.6; }
+  .ips-pf-part-head .ips-pf-add, .ips-pf-part-head .ips-pf-add-guide { font-size: 80%; padding: 0 8px; line-height: 1.6; }
+  .ips-pf-questions { margin: 0; padding-left: 18px; } .ips-pf-guides td { vertical-align: top; }
+  .ips-pf-rename { display: inline-block; } .ips-pf-rename summary { list-style: none; display: inline-block; } .ips-pf-rename summary::-webkit-details-marker { display: none; }
+  .ips-pf-question { border: 1px solid #dee2e6; border-radius: 4px; padding: 6px 8px; margin-bottom: 6px; } .ips-pf-qhead { display: flex; gap: 4px; align-items: center; }
+  .ips-pf-list-row { display: flex; gap: 4px; align-items: flex-start; margin-bottom: 4px; }
   .ips-pf-rule .ips-pf-actions .btn { font-size: 75%; padding: 0 5px; line-height: 1.5; border-radius: 3px; vertical-align: baseline; }
   .ips-pf-how { align-items: center; gap: 8px; margin-top: 6px; } .ips-pf-how input { width: 7em; flex: none; } .ips-pf-how .ips-pf-hint { margin: 0; }
   .ips-pf-dialog { width: min(760px, 95vw); max-height: 90vh; padding: 0; border: 1px solid #bbb; border-radius: 6px; box-shadow: 0 8px 30px rgba(0,0,0,0.3); }
@@ -185,6 +204,18 @@ const STYLE = `
   .ips-ed-section-body { padding: 8px 12px; }
   .ips-ed-section-body[hidden] { display: none; }
   .ips-ed-modes { margin-bottom: 8px; font-size: 90%; } .ips-ed-mode { margin-right: 16px; font-weight: normal; }
+  .ips-ed-mode-off { color: #aaa; }
+  .ips-ed-profile { background-color: #f4f0fb; border: 1px solid #ddd3ee; border-radius: 4px; padding: 6px 10px; margin-bottom: 10px; }
+  .ips-ed-guides { margin: 0 0 10px 0; padding: 6px 10px 6px 28px; font-size: 92%; background-color: #fffbe6; border: 1px solid #f3e7b3; border-radius: 4px; }
+  .ips-ed-guide { margin-bottom: 4px; line-height: 2.1; }
+  .ips-ed-guide .ips-ed-g-input { display: inline-block; width: auto; min-width: 4em; max-width: 14em; height: 26px; padding: 1px 4px; margin: 0 4px 0 2px; vertical-align: middle; font-size: 95%; }
+  .ips-ed-guide .ips-ed-g-qty { width: 6em; min-width: 0; }
+  .ips-ed-guide-dismiss { margin-right: 6px; padding: 0 6px; font-size: 85%; line-height: 1.6; vertical-align: middle; }
+  .ips-ed-guide-handled { margin-right: 6px; font-size: 85%; color: #3c763d; cursor: pointer; }
+  .ips-ed-guide-apply { margin-left: 4px; }
+  .ips-ed-guide-note { color: #a94442; font-size: 90%; }
+  .ips-ed-guide-dismissed { color: #999; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ips-ed-other-guides { margin-bottom: 10px; }
   .ips-ed-row { border: 1px solid #e3e6ea; border-radius: 4px; padding: 6px 10px; margin-bottom: 8px; background: #fff; }
   .ips-ed-row-head { display: flex; justify-content: space-between; align-items: center; }
   .ips-ed-remove { padding: 0; font-size: 85%; }
@@ -249,6 +280,9 @@ const STYLE = `
   .ips-tt tr.ips-tt-seen > td { background-color: #EFEFEF; }
   .ips-tt tr.ips-tt-missing > td:last-child { color: #c82333; }
   .ips-tt .ips-tt-when { color: #3a4d5e; margin-left: 6px; }
+  .ips-tt td.ips-tt-age { white-space: nowrap; }
+  .ips-banner-age { margin-left: auto; text-align: right; }
+  .ips-banner-age .ips-banner-age-label { font-size: 85%; color: #444; }${AGE_STYLE}
 </style>
 <script>
   // a form with data-confirm asks first: the message is an attribute (escaped as one), never script
@@ -318,24 +352,22 @@ function alert(message, kind = 'warning') {
 }
 
 /**
- * The line at the top of every page: who is logged in, and what they can get to.
- * @param {{base: string, user?: Object, csrf?: string}} ctx
+ * The administrators' links at the top of every page. Who is logged in (or Login) is the
+ * right-most item of the top menu, as on every module's pages ([%account%], library/security/auth)
+ * @param {{base: string, user?: Object}} ctx
  */
 function userBar(ctx) {
-  const base = escape(ctx.base);
   const u = ctx.user;
-  if (!u) {
-    return `<div class="ips-userbar"><a href="${base}/login">Login</a></div>`;
+  if (!u || !u.isAdmin) {
+    return '';
   }
-  const parts = [`Logged in as <b>${escape(u.name)}</b>`];
-  if (u.isAdmin) {
-    parts.push(`<a href="${base}/admin/projects">Projects</a>`);
-    parts.push(`<a href="${base}/admin/users">Users</a>`);
-    parts.push(`<a href="${base}/StructureDefinition">Clinical profiles</a>`);
-    parts.push(`<a href="${base}/national-profiles">National profiles</a>`);
-    parts.push(`<a href="${base}/reports">Reports</a>`);
-  }
-  parts.push(`<form method="post" action="${base}/logout" class="ips-inline">${csrfField(ctx.csrf)}<button type="submit" class="btn btn-link" style="padding: 0; font-size: 100%; vertical-align: baseline">Logout</button></form>`);
+  const base = escape(ctx.base);
+  const parts = [
+    `<a href="${base}/admin/projects">Projects</a>`,
+    `<a href="${base}/StructureDefinition">Clinical profiles</a>`,
+    `<a href="${base}/national-profiles">National profiles</a>`,
+    `<a href="${base}/reports">Reports</a>`
+  ];
   return `<div class="ips-userbar">${parts.join(' &nbsp;|&nbsp; ')}</div>`;
 }
 
@@ -363,13 +395,19 @@ function crumbs(ctx, project, extra) {
  */
 function renderHome(projects, ctx) {
   let h = STYLE + userBar(ctx);
-  h += '<p>Each project is a collection of International Patient Summary documents, with its own FHIR endpoint ' +
-    '(<code>POST</code> / <code>GET {project}/Bundle</code>) and web pages. ' +
-    `<a href="${escape(ctx.base)}/StructureDefinition">Clinical profiles</a> say what kinds of clinical document are expected to contain, and ` +
-    `<a href="${escape(ctx.base)}/national-profiles">national profiles</a> are the IPS document profiles that national implementation guides define. ` +
-    `<a href="${escape(ctx.base)}/reports">Reports</a> are tables of data drawn from the documents, with SQL statements summarising them, shown in each project. ` +
-    `The <a href="${escape(ctx.base)}/view">SHL viewer</a> opens SMART Health Links and Verifiable Health Links that carry IPS documents. ` +
-    `To make an IPS document - to download, share as a QR code, or submit to a project - <a href="${escape(ctx.base)}/compose">compose a document</a>.</p>`;
+  h += '<p>Each project is a collection of International Patient Summary documents. Users can:</p> ' +
+       '<ul> ' +
+       '  <li>Upload their own documents through the web or the FHIR API, create a document directly, or through QR Codes (see below)</li> ' +
+       `  <li>Once uploaded, each document is check for validity against international IPS and other <a href="${escape(ctx.base)}/national-profiles">jurisdictional IPS variants</a></li> ` +
+       '  <li>Terminology is converted to international suitable versions where possible, and the document is assessed for international suitability</li> ' +
+       `  <li>The document is checked against clinical criteria for different conditions (<a href="${escape(ctx.base)}/StructureDefinition">Clinical profiles</a>)</li> ` +
+       '  <li>An AI Agent checks the document for coherence</li> ' +
+       '  <li>The original or internationalised document can be downloaded directly, or via the FHIR API or turned into a QR code</li> ' +
+       '  <li>Documents can be signed, and signatures are checked, and patients can comment on the document</li> ' +
+       '</ul>' +
+       `<p>Each project produce <a href="${escape(ctx.base)}/reports">Reports</a> (tables of data drawn from the documents). ` +
+       `In addition, the <a href="${escape(ctx.base)}/view">SHL viewer</a> opens SMART Health Links and Verifiable Health Links that carry IPS documents. ` +
+       `To make an IPS document - to download, share as a QR code, or submit to a project - <a href="${escape(ctx.base)}/compose">compose a document</a>.</p>`;
   if (projects.length === 0) {
     h += '<p>There are no projects yet' + (ctx.user?.isAdmin ? `: <a href="${escape(ctx.base)}/admin/projects">create one</a>` : '') + '.</p>';
   } else {
@@ -421,31 +459,27 @@ function viewerInstructions(ctx) {
     'Don\'t use it for real patients\' documents.</p></div>';
 }
 
-function renderLogin(ctx, error) {
-  const base = escape(ctx.base);
-  let h = STYLE + crumbs(ctx) + alert(error, 'danger');
-  h += `<form method="post" action="${base}/login" style="max-width: 360px">${csrfField(ctx.csrf)}` +
-    '<div class="mb-3"><label for="login" class="form-label">Username</label>' +
-    '<input type="text" class="form-control" id="login" name="login" required autocomplete="username"/></div>' +
-    '<div class="mb-3"><label for="password" class="form-label">Password</label>' +
-    '<input type="password" class="form-control" id="password" name="password" required autocomplete="current-password"/></div>' +
-    '<button type="submit" class="btn btn-primary">Login</button></form>';
-  return h;
-}
-
 /**
  * The administrator's projects page: create, edit, delete, and who manages each.
- * @param {Array} projects - from store.projects()
- * @param {Array} users - from store.users()
+ * @param {Array} projects - from IpsModule.projectsWithManagers()
+ * @param {Array} users - the users who can be made managers: the IPS Project Admins
  */
 function renderProjects(projects, users, ctx, message) {
   const base = escape(ctx.base);
   let h = STYLE + userBar(ctx) + crumbs(ctx, null, 'Projects') + alert(message);
-  h += '<p>A project\'s code is its address: <code>' + base + '/{code}</code>. Codes are 2-32 lower case letters, digits and hyphens, and can\'t be changed once a project exists.</p>';
-  const managerBoxes = (p, form) => users.map(u => {
-    const on = p && p.managers.some(m => m.id === u.id);
-    return `<label class="ips-inline" style="margin-right: 8px; font-weight: normal"><input form="${form}" type="checkbox" name="manager" value="${u.id}"${on ? ' checked' : ''}/> ${escape(u.login)}</label>`;
-  }).join('') || '<span class="ips-small">(no users yet)</span>';
+  h += '<p>A project\'s managers can be any of the users with the <b>IPS Project Admin</b> role, which the server\'s administrator gives on ' +
+    '<a href="/auth/admin/users">the users page</a>. A project\'s code is its address: <code>' + base + '/{code}</code>. ' +
+    'Codes are 2-32 lower case letters, digits and hyphens, and can\'t be changed once a project exists.</p>';
+  const box = (form, u, on, note = '') => `<label class="ips-inline" style="margin-right: 8px; font-weight: normal"><input form="${form}" type="checkbox" name="manager" value="${u.id}"${on ? ' checked' : ''}/> ` +
+    `${escape(u.login)}${note}</label>`;
+  const managerBoxes = (p, form) => {
+    const current = p ? p.managers : [];
+    // a manager who is no longer an IPS Project Admin is shown until taken off
+    const others = current.filter(m => !users.some(u => u.id === m.id))
+      .map(m => box(form, m, true, ' <span class="ips-small">(not an IPS Project Admin)</span>'));
+    const boxes = users.map(u => box(form, u, current.some(m => m.id === u.id))).concat(others);
+    return boxes.join('') || '<span class="ips-small">(no users have the IPS Project Admin role)</span>';
+  };
   h += '<table class="table table-sm ips-table"><tr><th>Code</th><th>Name</th><th>Description</th><th>Managers</th><th>Documents</th><th></th></tr>';
   for (const p of projects) {
     const form = `project-${p.id}`;
@@ -465,36 +499,6 @@ function renderProjects(projects, users, ctx, message) {
     `<td>${managerBoxes(null, 'project-new')}</td><td></td>` +
     `<td><form id="project-new" method="post" action="${base}/admin/projects">${csrfField(ctx.csrf)}` +
     '<button type="submit" class="btn btn-primary ips-btn" style="font-size: 85%; padding: 1px 10px">Create</button></form></td></tr>';
-  return h + '</table>';
-}
-
-/**
- * The administrator's users page.
- * @param {Array} users - from store.users()
- */
-function renderUsers(users, ctx, message) {
-  const base = escape(ctx.base);
-  let h = STYLE + userBar(ctx) + crumbs(ctx, null, 'Users') + alert(message);
-  h += `<p>Users manage projects: which ones is set on the <a href="${base}/admin/projects">projects</a> page. ` +
-    'Leave the password blank to keep it.</p>';
-  h += '<table class="table table-sm ips-table"><tr><th>Username</th><th>Name</th><th>Password</th><th>Manages</th><th></th></tr>';
-  for (const u of users) {
-    const form = `user-${u.id}`;
-    const action = `${base}/admin/users/${u.id}`;
-    h += `<tr><td>${escape(u.login)}</td>` +
-      `<td><input form="${form}" type="text" name="name" required class="form-control" style="font-size: 85%" value="${escape(u.name)}"/></td>` +
-      `<td><input form="${form}" type="password" name="password" class="form-control" style="font-size: 85%" autocomplete="new-password" placeholder="(unchanged)"/></td>` +
-      `<td>${u.projects.map(c => `<code>${escape(c)}</code>`).join(' ')}</td>` +
-      `<td style="white-space: nowrap"><form id="${form}" method="post" action="${action}" class="ips-inline">${csrfField(ctx.csrf)}` +
-      '<button type="submit" class="btn btn-primary ips-btn" style="font-size: 85%; padding: 1px 10px">Save</button></form> ' +
-      `<form method="post" action="${action}/delete" class="ips-inline" data-confirm="${escape(`Delete user ${u.login}?`)}">${csrfField(ctx.csrf)}` +
-      '<button type="submit" class="btn btn-default ips-btn" style="font-size: 85%; padding: 1px 10px">Delete</button></form></td></tr>';
-  }
-  h += '<tr><td><input form="user-new" type="text" name="login" required class="form-control" style="font-size: 85%" placeholder="username" autocomplete="off"/></td>' +
-    '<td><input form="user-new" type="text" name="name" required class="form-control" style="font-size: 85%" placeholder="Name"/></td>' +
-    '<td><input form="user-new" type="password" name="password" required class="form-control" style="font-size: 85%" autocomplete="new-password" placeholder="at least 8 characters"/></td>' +
-    `<td></td><td><form id="user-new" method="post" action="${base}/admin/users">${csrfField(ctx.csrf)}` +
-    '<button type="submit" class="btn btn-primary ips-btn" style="font-size: 85%; padding: 1px 10px">Add</button></form></td></tr>';
   return h + '</table>';
 }
 
@@ -524,6 +528,19 @@ function projectNav(project, ctx) {
   return h + '</div>';
 }
 
+/** What submitting on the API needs, for the documentation: '' when anyone can */
+function submitNote(project) {
+  const token = tokenConfigured(project.token);
+  const users = project.submit_users === 'any' ? 'a user' : project.submit_users === 'approved' ? 'an approved user' : '';
+  if (token && users) {
+    return ` (this project requires its token, or ${users}'s API token: <code>Authorization: Bearer {token}</code>)`;
+  }
+  if (users) {
+    return ` (this project requires ${users}'s API token, made on their account page: <code>Authorization: Bearer {token}</code>)`;
+  }
+  return token ? ' (this project requires a token: <code>Authorization: Bearer {token}</code>)' : '';
+}
+
 /** The documentation at the foot of a project's page: how to reach it as a FHIR endpoint. */
 function projectDocs(project, ctx) {
   const purl = projectUrl(ctx, project);
@@ -531,8 +548,12 @@ function projectDocs(project, ctx) {
     `<p>This project is a FHIR endpoint: <code>${purl}</code> (<a href="${purl}/metadata">CapabilityStatement</a>). ` +
     'Documents are IPS Bundles (<code>type: document</code>, a Composition first, with the Patient it refers to) in JSON.</p>' +
     '<table class="table table-sm ips-table ips-api"><tr><th>Request</th><th></th></tr>' +
-    `<tr><td><code>POST ${purl}/Bundle</code></td><td>submit a document${tokenConfigured(project.token) ? ' (this project requires a token: <code>Authorization: Bearer {token}</code>)' : ''}; the response is the stored document, with its id</td></tr>` +
+    `<tr><td><code>POST ${purl}/Bundle</code></td><td>submit a document${submitNote(project)}; the response is the stored document, with its id</td></tr>` +
     `<tr><td><code>GET ${purl}/Bundle/{id}</code></td><td>read a document - JSON for a FHIR client, this web page for a browser (<code>?_format=json</code> forces JSON, <code>?download=1</code> downloads it)</td></tr>` +
+    `<tr><td><code>GET ${purl}/Bundle/{id}/$document?...</code></td><td>the document as the source view gives it for download or sharing: parameters <code>source</code> (original | modified), <code>format-type</code> (json | pdf | zip | shl | vhl), ` +
+    '<code>user-sign</code> (as the owner of the API token in <code>Authorization: Bearer</code>), <code>system-sign</code>, <code>patient-notes</code>, <code>regenerate-narrative</code> (true | false); ' +
+    'the JSON, a ZIP, a PDF, or the QR code (<code>image/png</code>) of an SHL or VHL: by <code>format-type</code>, else <code>Accept</code> (or <code>_format</code>) - <code>image/png</code> is a VHL\'s - ' +
+    '<a href="https://github.com/HealthIntersections/FHIRsmith/blob/main/ips/OperationDefinition-ips-document.json">OperationDefinition</a></td></tr>' +
     `<tr><td><code>GET ${purl}/Bundle?...</code></td><td>search: Bundle's search parameters (<code>_id</code>, <code>identifier</code>, <code>_lastUpdated</code>, <code>composition</code>), chained to the Composition and Patient as ` +
     '<code>composition.date</code>, <code>composition.title</code>, <code>composition.patient.name</code>, <code>composition.patient.gender</code>, <code>composition.patient.birthdate</code>, <code>composition.patient.identifier</code>, ...; ' +
     'with <code>_sort</code>, <code>_count</code>, <code>_offset</code>, <code>_summary=count</code>, and <code>processing-status</code> for where a document is in the pipeline (the CapabilityStatement lists them all)</td></tr>' +
@@ -652,13 +673,23 @@ function renderSubmit(project, ctx, options = {}) {
   let h = STYLE + userBar(ctx) + crumbs(ctx, project, 'Submit') + alert(options.error, 'danger');
   h += '<p>Paste an IPS document (a FHIR R4 <code>Bundle</code> of type <code>document</code>, as JSON, whose first entry is the ' +
     'Composition), or choose a file. Once received, the document is queued for processing.</p>';
+  h += '<div class="alert alert-warning">Everyone can see the documents in a project. Don\'t submit real patients\' documents.</div>';
   if (options.aiEnabled) {
     h += '<div class="alert alert-info">Documents submitted to this project are sent to an external AI service for assessment, as part of their processing.</div>';
   }
+  if (options.blocked) {
+    // users only, and this one can't: say why, and (logged out) how
+    h += `<div class="alert alert-warning">${escape(options.blocked)}${options.login && options.loginUrl ? ` - <a href="${escape(options.loginUrl)}">log in</a>` : ''}.</div>`;
+    return h;
+  }
   h += `<form method="post" action="${purl}/submit" class="ips-form">${csrfField(ctx.csrf)}`;
+  if (options.asUser && ctx.user) {
+    h += `<div class="ips-small">You are submitting as <b>${escape(ctx.user.name)}</b>.</div>`;
+  }
   if (options.needsToken) {
     h += '<label for="token">Submission token</label><input type="password" id="token" name="token" required autocomplete="off"/>' +
-      '<div class="ips-small">This project requires a token to submit documents; ask its managers.</div>';
+      '<div class="ips-small">This project requires a token to submit documents; ask its managers.' +
+      (options.login && options.loginUrl ? ` Or <a href="${escape(options.loginUrl)}">log in</a>: it takes documents from users too.` : '') + '</div>';
   }
   h += '<label for="file">File</label><input type="file" id="file" accept=".json,application/json,application/fhir+json"/>';
   h += `<label for="bundle">Document</label><textarea id="bundle" name="bundle" required>${escape(options.bundle || '')}</textarea>`;
@@ -679,15 +710,34 @@ document.getElementById('file').addEventListener('change', function () {
 function renderSettings(project, ctx, message, options = {}) {
   const purl = projectUrl(ctx, project);
   let h = STYLE + userBar(ctx) + crumbs(ctx, project, 'Settings') + alert(message, message && /must|cannot|not a URL|Unknown|no model|no API key/.test(message) ? 'danger' : 'success');
-  h += '<h3>Submission token</h3>';
-  h += '<p>When a token is set, a document can only be submitted with it: in the <code>token</code> field of the ' +
+  const users = project.submit_users === 'any' || project.submit_users === 'approved' ? project.submit_users : '';
+  h += '<h3>Who may submit</h3>';
+  h += '<p>A project with no submission token and no users takes documents from anyone. Otherwise it takes them from whoever has its token, ' +
+    'and from the users chosen below: either will do.</p>';
+  h += '<h4>Submission token</h4>';
+  h += '<p>When a token is set, a document can be submitted with it: in the <code>token</code> field of the ' +
     `submission form, or in the <code>Authorization</code> header of a <code>POST ${purl}/Bundle</code> ` +
-    '(<code>Authorization: Bearer &lt;token&gt;</code>). Clear it and anyone can submit.</p>';
-  h += `<p>Current token: ${project.token ? `<code>${escape(project.token)}</code>` : '<i>none - submissions are open</i>'}</p>`;
+    `(<code>Authorization: Bearer &lt;token&gt;</code>).${users ? '' : ' Clear it and anyone can submit.'}</p>`;
+  h += `<p>Current token: ${project.token ? `<code>${escape(project.token)}</code>` : `<i>none${users ? '' : ' - submissions are open'}</i>`}</p>`;
   h += `<form method="post" action="${purl}/settings" class="ips-form" style="max-width: 480px">${csrfField(ctx.csrf)}` +
     '<label for="token">New token</label><input type="text" id="token" name="token" autocomplete="off" placeholder="leave blank to clear"/>' +
     '<p style="margin-top: 10px"><button type="submit" class="btn btn-primary">Save</button> ' +
     '<button type="submit" name="generate" value="1" class="btn btn-default">Generate a random token</button></p></form>';
+  h += '<h4>Users</h4>';
+  h += '<p>Users submit as themselves: on these pages logged in, and on the API with their own API token (<code>Authorization: Bearer fhs_...</code>, ' +
+    'made on their account page). The document records who submitted it.</p>';
+  h += `<form method="post" action="${purl}/settings" class="ips-form" style="max-width: 560px">${csrfField(ctx.csrf)}<input type="hidden" name="form" value="users"/>` +
+    [['', 'No users (only the token, or anyone if there is none)'], ['any', 'Any logged in user'],
+      ['approved', 'Approved users: those the server\'s administrator gives the IPS "Submit documents" role for this project (and the project\'s managers)']]
+      .map(([v, label]) => `<label style="font-weight: normal; display: block"><input type="radio" name="users" value="${v}"${users === v ? ' checked' : ''}/> ${escape(label)}</label>`).join('') +
+    '<p style="margin-top: 10px"><button type="submit" class="btn btn-primary">Save</button></p></form>';
+  if (users === 'approved') {
+    const approved = options.approved || [];
+    h += approved.length === 0
+      ? '<p><i>No users have been approved yet.</i></p>'
+      : '<p>Approved: ' + approved.map(u => `${escape(u.name || u.login)} (<code>${escape(u.login)}</code>)`).join(', ') + '</p>';
+    h += '<p class="ips-small">The server\'s administrator approves users on <a href="/auth/admin/users">the users page</a> (the user\'s page, <i>Submit documents</i> for this project).</p>';
+  }
   h += aiSettingsHtml(project, ctx, options);
   h += '<h3>Managers</h3>';
   const managers = project.managers || [];
@@ -845,17 +895,59 @@ function nodeDetails(node) {
     .filter(Boolean).join(' ');
 }
 
+/** Whether a node is an entry of a section. */
+function isSectionEntry(node, parent) {
+  return parent?.kind === 'section' && /^entry\[/.test(node.path);
+}
+
+/** When an entry was recorded, as written; '' if it doesn't say. */
+const recordedValue = (r) => recordedOf(r)?.value || '';
+
+/** When (as written) the entries in a section, and in its subsections, were recorded. */
+function sectionDates(section) {
+  const out = [];
+  for (const c of section.children) {
+    if (c.kind === 'section') {
+      out.push(...sectionDates(c));
+    } else if (isSectionEntry(c, section) && c.resource) {
+      out.push(recordedValue(c.resource));
+    }
+  }
+  return out.filter(Boolean);
+}
+
+/**
+ * A node's age (age.js): the document's, from its date to now; a section's, how much older its
+ * newest record is than the document; an entry's, how much older its record is than the document.
+ * It's the age of the record (recordedDate, dateAsserted, issued...), not of what happened (onset...).
+ * Nothing for the rest.
+ */
+function nodeAge(node, parent, docDate, bundle, now) {
+  if (node.kind === 'root') {
+    return documentAgeMarker(bundle, now);
+  }
+  if (node.kind === 'section') {
+    return relativeAgeMarker(sectionDates(node), docDate, 'section');
+  }
+  if (isSectionEntry(node, parent)) {
+    return node.resource ? relativeAgeMarker([recordedValue(node.resource)], docDate, 'entry') : noDateMarker('The entry is not in the document');
+  }
+  return '';
+}
+
 /**
  * The logical structure of a document (structure.js), as a tree table like the FHIR
- * specification's. Columns: the path (where the reference is), the type, the id, and what
- * the resource is and when. A reference that doesn't resolve in the document is shown as
+ * specification's. Columns: the path (where the reference is), the type, the id, what
+ * the resource is and when, and the age (of the document, and of each section and entry
+ * against the document). A reference that doesn't resolve in the document is shown as
  * external; a resource expanded elsewhere is shown again, greyed, saying where, and doesn't expand.
  */
-function renderStructure(bundle) {
+function renderStructure(bundle, now = Date.now()) {
   const top = structureTree(bundle);
   if (!top) {
     return '<p><i>The document has no Composition.</i></p>';
   }
+  const docDate = documentDate(bundle);
 
   // the rows: the lines are drawn as the cell's background, so they carry on through rows
   // that wrap; each level is UNIT px in, and the line to a node's children runs down from
@@ -864,7 +956,7 @@ function renderStructure(bundle) {
   const LINE = '#adb5bd';
   let rows = '';
   let next = 0;
-  function walk(node, depth, parentId, lines, last, hidden) {
+  function walk(node, depth, parentId, lines, last, hidden, parent) {
     const id = next++;
     const bg = [];
     lines.forEach((on, k) => {
@@ -892,18 +984,19 @@ function renderStructure(bundle) {
     const details = nodeDetails(node);
     rows += `<tr data-tt-id="${id}"` + (parentId === null ? '' : ` data-tt-parent="${parentId}"`) + (cls ? ` class="${cls}"` : '') + (hidden ? ' hidden' : '') + '>' +
       `<td class="ips-tt-path"${style}>${toggle}<img src="/assets/images/icon_${node.icon}.png" alt="" width="16" height="16"/> ${escape(node.path)}</td>` +
-      `<td>${escape(node.type)}</td><td${idTitle}>${idCell}</td><td>${details}</td></tr>`;
+      `<td>${escape(node.type)}</td><td${idTitle}>${idCell}</td><td>${details}</td>` +
+      `<td class="ips-tt-age">${nodeAge(node, parent, docDate, bundle, now)}</td></tr>`;
     node.children.forEach((c, i) => {
       const lastChild = i === node.children.length - 1;
-      walk(c, depth + 1, id, depth === 0 ? [] : [...lines, !last], lastChild, hidden || closed);
+      walk(c, depth + 1, id, depth === 0 ? [] : [...lines, !last], lastChild, hidden || closed, node);
     });
   }
-  walk(top, 0, null, [], true, false);
+  walk(top, 0, null, [], true, false, null);
 
   let h = '<div class="ips-tree-tools"><button type="button" class="btn btn-default ips-tt-all" data-open="1">Expand all</button> ' +
     '<button type="button" class="btn btn-default ips-tt-all" data-open="">Collapse all</button></div>';
   h += '<noscript><style>.ips-tt tr[hidden] { display: table-row; } .ips-tt-toggle, .ips-tree-tools { display: none; }</style></noscript>';
-  h += '<table class="table table-condensed ips-tt"><thead><tr><th>Path</th><th>Type</th><th>Id</th><th>Details</th></tr></thead><tbody>' + rows + '</tbody></table>';
+  h += '<table class="table table-condensed ips-tt"><thead><tr><th>Path</th><th>Type</th><th>Id</th><th>Details</th><th>Age</th></tr></thead><tbody>' + rows + '</tbody></table>';
   h += `<script>
 (function () {
   var rows = Array.prototype.slice.call(document.querySelectorAll('.ips-tt tbody tr'));
@@ -948,7 +1041,8 @@ function findingHtml(f) {
 /**
  * Whether the analysis found nothing to say about a node: All OK, and nothing else but the
  * narrative - which doesn't matter for a resource, but a section without narrative is a problem -
- * and the Composition's negation (unless there's more than one approach: that's attention).
+ * the Composition's negation (unless there's more than one approach: that's attention), and why
+ * a section is empty (its emptyReason).
  */
 function analysisOk(findings, isSection) {
   if (!Array.isArray(findings) || findings.length === 0) {
@@ -956,7 +1050,9 @@ function analysisOk(findings, isSection) {
   }
   // nothing that needs looking at: All OK, how negation is done, narrative (but a section
   // needs some), and extensions the validator knows - an unknown or modifier extension is a problem
-  return findings.every(f => f && (f.kind === 'ok' || f.kind === 'negation' || (f.kind === 'extension' && f.found) ||
+  // (an analysis made before the emptyReason had a kind of its own has it as a note)
+  return findings.every(f => f && (f.kind === 'ok' || f.kind === 'negation' || f.kind === 'empty' ||
+    (f.kind === 'note' && typeof f.text === 'string' && f.text.startsWith('Empty: ')) || (f.kind === 'extension' && f.found) ||
     (f.kind === 'narrative' && !(isSection && f.text === 'No narrative'))));
 }
 
@@ -966,10 +1062,39 @@ function analysisOk(findings, isSection) {
  * row with what the analysis step found (analysis.js).
  */
 function renderAnalysis(row, options = {}) {
+  const sigs = renderSignatures(row);
   const r = row.results?.analysis;
   if (!r || (r.result.status && r.result.status !== 'done') || !isObject(r.result.items)) {
-    return noResultNote(row, 'analysis', 'There is no analysis of this document', options);
+    return sigs + noResultNote(row, 'analysis', 'There is no analysis of this document', options);
   }
+  return sigs + renderAnalysisTable(row, r);
+}
+
+const SIGNATURE_LABELS = { error: 'Error', warning: 'Warning', information: 'Information' };
+
+/**
+ * What the signatures step found (pipeline.js, signatures.js), for the top of the analysis
+ * view: each outcome with its severity (as a word, and coloured), the key it is about, and
+ * what it says. Nothing for a document processed before the step existed, or not yet
+ */
+function renderSignatures(row) {
+  const r = row.results?.signatures;
+  if (!r || (r.result.status && r.result.status !== 'done') || !Array.isArray(r.result.outcomes)) {
+    return '';
+  }
+  // a key id links to the key store's page for it, when there is one
+  const keysListed = require('../library/security/keystore').initialized;
+  const items = r.result.outcomes.map(o => {
+    const sev = SIGNATURE_LABELS[o.status] ? o.status : 'error';
+    return `<li><span class="ips-badge" style="background-color: ${SEVERITY_COLOURS[sev]}">${SIGNATURE_LABELS[sev]}</span> ` +
+      (o.keyId ? (keysListed ? `<a href="/keys/key/${encodeURIComponent(o.keyId)}"><code>${escape(o.keyId)}</code></a>: ` : `<code>${escape(o.keyId)}</code>: `) : '') +
+      `${escape(o.description)}</li>`;
+  }).join('');
+  return `<div class="ips-signatures"><h4>Signatures</h4><ul class="ips-signature-outcomes">${items || '<li><i>The signature check said nothing</i></li>'}</ul></div>`;
+}
+
+/** The analysis table (renderAnalysis), from the analysis step's result */
+function renderAnalysisTable(row, r) {
   const top = structureTree(row.bundle);
   if (!top) {
     return '<p><i>The document has no Composition.</i></p>';
@@ -1024,7 +1149,7 @@ function renderAnalysis(row, options = {}) {
     '<span class="ips-an-subject">a subject that is not the document\'s, or a focus</span>, ' +
     '<span class="ips-an-attention">dates in the future where none is expected (not period ends, expiry or due dates, schedules, nor appointments, requests and plans that are not over, or events still to come), values given as an extension instead (a data-absent-reason, say), a Patient\'s links, a Composition that is not final, and a document that uses more than one approach to negation</span>, ' +
     'a section\'s emptyReason or an author other than its container\'s, whether there is narrative, and - on the Composition - how the document says there is nothing to report (negation): with a section\'s emptyReason (the IPS pattern), with entries whose code says so, like No known allergy (the US Core pattern), or not at all; and <span class="ips-an-error">SNOMED CT codes that do not say which edition they are from, when the jurisdiction of the document is unknown (the International Edition is assumed)</span>. A resource with nothing else to say is All OK. References to resources that are not in the document are left out. ' +
-    'An extension is known when the validator has its definition (hover over "known" to see it). Only show problems hides what is All OK, or has nothing more to say than known extensions - an unknown extension, or a modifier extension, is a problem; and, for a resource, whether it has narrative doesn\'t matter, but a section without narrative is a problem.</p></div>';
+    'An extension is known when the validator has its definition (hover over "known" to see it). Only show problems hides what is All OK, or has nothing more to say than known extensions - an unknown extension, or a modifier extension, is a problem; and, for a resource, whether it has narrative doesn\'t matter, but a section without narrative is a problem. Why a section is empty (its emptyReason) is not a problem.</p></div>';
   h += `<script>
 (function () {
   var KEY = 'fhirsmith.ips.analysis.problemsOnly';
@@ -1465,6 +1590,90 @@ function renderAi(row, options = {}) {
   return h;
 }
 
+
+/**
+ * The Patient Comments view: the one comment the patient makes on the document - the accuracy or
+ * appropriateness of its content (typically a diagnosis in the problems section). Everyone sees it;
+ * anyone logged in can write it.
+ * @param {Object} row - from store.read(), with .comment (store.patientComment) or not
+ * @param {{base: string, user?: Object, csrf?: string, docUrl: string, here?: string, saved?: boolean}} ctx
+ */
+/**
+ * A markdown text area with Write | Preview switches; the preview (in the browser, CommonMark)
+ * says when there is HTML in it, which can't be saved: pure markdown only. Inside a form.
+ * @param {{base: string}} ctx
+ * @param {{prefix: string, name: string, value: string, max: number, rows: number, noun: string, label: string}} f -
+ *   prefix: for the elements' ids; label: HTML
+ */
+function markdownField(ctx, f) {
+  const id = (s) => escape(`${f.prefix}-${s}`);
+  let h = `<div class="ips-switch" role="tablist"><a href="#" class="active" id="${id('write')}" role="tab" aria-controls="${id('text')}">Write</a>` +
+    `<a href="#" id="${id('preview')}" role="tab" aria-controls="${id('shown')}">Preview</a></div>`;
+  h += `<label for="${id('text')}" class="ips-small">${f.label}</label>` +
+    `<textarea id="${id('text')}" name="${escape(f.name)}" class="form-control" rows="${f.rows}" maxlength="${f.max}">${escape(f.value || '')}</textarea>` +
+    `<div id="${id('shown')}" class="ips-patient-comment" style="display: none; min-height: 8em" aria-live="polite"></div>`;
+  h += `<script src="${escape(assets.src(ctx.base, 'vendor/commonmark.min.js'))}"></script>`;
+  const js = (s) => JSON.stringify(s).replace(/</g, '\\u003c');
+  h += `<script>
+(function () {
+  var text = document.getElementById(${js(`${f.prefix}-text`)}), shown = document.getElementById(${js(`${f.prefix}-shown`)});
+  var write = document.getElementById(${js(`${f.prefix}-write`)}), preview = document.getElementById(${js(`${f.prefix}-preview`)});
+  var warning = ${js(`<div class="alert alert-danger">The ${f.noun} has HTML in it: only pure markdown is allowed, so it cannot be saved like this.</div>`)};
+  function show(previewing) {
+    if (previewing) {
+      var cm = window.commonmark;
+      if (!cm) {
+        shown.innerHTML = '<p><i>(the preview could not be made)</i></p>';
+      } else {
+        var doc = new cm.Parser().parse(text.value), w = doc.walker(), ev, html = false;
+        while ((ev = w.next())) {
+          if (ev.entering && (ev.node.type === 'html_block' || ev.node.type === 'html_inline')) { html = true; }
+        }
+        shown.innerHTML = (html ? warning : '') + new cm.HtmlRenderer({ safe: true }).render(doc);
+      }
+    }
+    text.style.display = previewing ? 'none' : '';
+    shown.style.display = previewing ? '' : 'none';
+    write.className = previewing ? '' : 'active';
+    preview.className = previewing ? 'active' : '';
+  }
+  write.addEventListener('click', function (e) { e.preventDefault(); show(false); });
+  preview.addEventListener('click', function (e) { e.preventDefault(); show(true); });
+})();
+</script>`;
+  return h;
+}
+
+function renderPatientComments(row, ctx) {
+  const c = row.comment;
+  let h = '<p class="ips-small">This is a section for any comments the patient wishes to make about the accuracy or appropriateness of the content in the document.</p>';
+  if (ctx.saved) {
+    h += '<div class="alert alert-success">The comment has been saved.</div>';
+  }
+  if (c) {
+    h += `<div class="ips-patient-comment">${markdownHtml(c.markdown)}</div>`;
+    h += `<p class="ips-small">Last changed ${escape(c.updated)}${c.by ? ` by ${escape(c.by)}` : ''}</p>`;
+  } else {
+    h += '<p><i>The patient has made no comments on this document.</i></p>';
+  }
+  if (!ctx.user) {
+    h += `<p class="ips-small"><a href="${escape(`/auth/login?return=${encodeURIComponent(ctx.here || ctx.docUrl)}`)}">Log in</a> to write the patient's comment.</p>`;
+  } else {
+    h += `<h3>${c ? 'Edit the comment' : 'Write a comment'}</h3>`;
+    h += `<form method="post" action="${escape(ctx.docUrl)}/comment">${csrfField(ctx.csrf)}`;
+    h += markdownField(ctx, {
+      prefix: 'pc', name: 'comment', value: c ? c.markdown : '', max: PATIENT_COMMENT_MAX, rows: 12, noun: 'comment',
+      label: 'The comment, in <a href="https://commonmark.org/help/">markdown</a> - pure markdown: no HTML is allowed. Saving it replaces the comment there was; saving it empty removes it.'
+    });
+    h += '<div style="margin-top: 6px"><button type="submit" class="btn btn-primary">Save</button></div></form>';
+  }
+  h += '<div class="ips-explain"><p class="ips-small">The patient\'s own comments on the document - where they take issue with its content, such as a diagnosis in the problems section ' +
+    '(these are notoriously unreliable). The patient may be right or wrong: the comment is what they say, not a correction. ' +
+    'There is one comment per document, written in markdown; it is kept apart from the document, which is not changed, and processing the document again leaves it alone. ' +
+    'Everyone can see it; anyone logged in can change it.</p></div>';
+  return h;
+}
+
 /**
  * The validation view: what the validator made of the document.
  * @param {Object} row - from store.read(), with .results.validation (from store.readResult) or not
@@ -1620,7 +1829,7 @@ function composeNotes(project, options) {
     '(a patient with a name, an author, and the allergies, problems and medications sections, each with entries or saying why it is empty). ' +
     (project ? `Submitting adds the document to ${escape(project.name)}, where everyone can see it` : 'Submitting adds the document to the project you choose, where everyone can see it') +
     (options.aiEnabled ? ', and sends it to an external AI service for assessment' : '') + '; ' +
-    'sharing as a QR code stores it, encrypted, on this server for the days you choose.';
+    'sharing as a QR code stores it, encrypted, on this server for the days you choose. Don\'t use it for real patients\' documents.';
 }
 
 /** The document creators to choose from (for a project, or none). */
@@ -1634,6 +1843,13 @@ function renderComposeChoice(project, ctx, options) {
   h += '<table class="table ips-table" style="max-width: 60em">';
   for (const e of options.editors) {
     h += `<tr><td style="white-space: nowrap"><a class="btn btn-primary" href="${base}/${e.key}">${escape(e.name)}</a></td><td>${escape(e.description)}</td></tr>`;
+  }
+  // the general editor, following a clinical profile: its rules narrow the choices, its guided input is shown in the sections
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  for (const pf of options.profiles || []) {
+    h += `<tr><td style="white-space: nowrap"><a class="btn btn-default" href="${base}/general?profile=${encodeURIComponent(pf.id)}">${escape(pf.title)}</a></td>` +
+      `<td>The general IPS editor, following the clinical profile <a href="${escape(ctx.base)}/StructureDefinition/${encodeURIComponent(pf.id)}">${escape(pf.title)}</a> ` +
+      `(${plural(pf.rules, 'rule')}, ${plural(pf.guides, 'guided input')}): the choices its rules don't allow are greyed out, and its guided input is shown at the head of each section.</td></tr>`;
   }
   h += '</table>';
   if (project) {
@@ -1651,11 +1867,13 @@ function renderCompose(project, ctx, options) {
   h += '<p>Build an International Patient Summary here: the patient, the document\'s author, and the sections. ' +
     (options.from ? 'The form holds what it can of the original document; submitting makes a new document in the project. ' : '') +
     (options.canLookup ? 'Coded fields look codes up on the terminology server as you type (in the value sets this server holds the element to); ' : 'This server has no terminology server to look codes up on (modules.ips.txServer), so coded fields take text only; ') +
-    'anything can also be entered as plain text. ' + composeNotes(project, options) + '</p>';
+    'anything can also be entered as plain text. ' + composeNotes(project, options) + '</p>' +
+    (options.guidance ? `<div class="ips-ed-profile">Following the clinical profile <a href="${escape(options.guidance.url)}"><b>${escape(options.guidance.title)}</b></a>: ` +
+      'the choices its rules don\'t allow are greyed out, and its guided input is shown at the head of each section.</div>' : '');
   h += '<noscript><div class="alert alert-warning">The editor needs scripts' + (project ? `; without them, use the <a href="${projectUrl(ctx, project)}/submit">submission form</a>` : '') + '.</div></noscript>';
   h += '<div id="ips-editor"></div>';
   const cfg = {
-    project: project ? project.code : '', schema: options.schema, model: options.model, testPatients: options.testPatients || [],
+    project: project ? project.code : '', schema: options.schema, model: options.model, testPatients: options.testPatients || [], guidance: options.guidance || null,
     urls: { build: `${ctx.base}/compose/build`, model: `${ctx.base}/compose/model`, lookup: options.canLookup ? `${ctx.base}/compose/lookup` : null, back: project ? `${ctx.base}/${encodeURIComponent(project.code)}` : base },
     actions: options.actions
   };
@@ -1871,7 +2089,8 @@ function renderProfiles(list, ctx) {
   h += '<div class="ips-banner"><b class="ips-project-name">Clinical profiles</b></div>';
   if (ctx.user?.isAdmin) {
     h += '<div class="ips-actions-line">' +
-      `<a class="btn btn-primary" href="${base}/StructureDefinition/new">New profile</a> ` +
+      '<input type="text" id="ips-pf-new-title" class="form-control ips-inline" style="width: 22em; display: inline-block" placeholder="The new profile\'s title" aria-label="The new profile\'s title"/> ' +
+      '<button type="button" class="btn btn-primary" id="ips-pf-new">New profile</button> ' +
       '<label class="btn btn-default" style="margin: 0">Upload a profile (JSON)<input type="file" id="ips-pf-upload" accept=".json,application/json,application/fhir+json" hidden/></label>' +
       '<span id="ips-pf-upload-msg" class="ips-small" style="margin-left: 8px"></span></div>';
   }
@@ -1894,6 +2113,17 @@ function renderProfiles(list, ctx) {
     h += `<script>(function () {
   var input = document.getElementById('ips-pf-upload');
   var msg = document.getElementById('ips-pf-upload-msg');
+  // a new profile: just its title, then its page, where its rules are added
+  var newTitle = document.getElementById('ips-pf-new-title');
+  document.getElementById('ips-pf-new').addEventListener('click', function () {
+    var title = newTitle.value.trim();
+    if (!title) { msg.textContent = 'Give the new profile a title'; newTitle.focus(); return; }
+    msg.textContent = 'Making ' + title + '...';
+    fetch(${JSON.stringify(ctx.base + '/StructureDefinition')}, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ title: title, constraints: [], _csrf: ${JSON.stringify(ctx.csrf || '').replace(/</g, '\\u003c')} }) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }, function () { return { ok: false, j: { problems: ['The server answered ' + r.status] } }; }); })
+      .then(function (a) { if (a.ok) { location.href = a.j.url; } else { msg.textContent = 'Not made: ' + (a.j.problems || []).join('; '); } });
+  });
   input.addEventListener('change', function () {
     var f = input.files && input.files[0];
     if (!f) { return; }
@@ -1933,22 +2163,69 @@ function profileSystemName(url) {
   return sys ? sys.name : (systemName(url) || url);
 }
 
+// what each of a section's checks (profiles.js SECTION_CHECKS) asks, as the editor puts it
+const SECTION_CHECK_WORDS = { isKnown: 'must be asked/known', hasData: 'must have supporting entries', sameSubject: 'about the same Patient' };
+
 /** The Section and Entry columns of a required section/entry row. */
-function sectionColumns(shape, titleOf) {
+function sectionColumns(shape, titleOf, codeDisplay) {
   const s = shape.section;
   const named = s.system === LOINC ? profiles.IPS_SECTIONS.find(x => x.code === s.code) : null;
   const section = (named
     ? `${escape(named.title)} <span class="ips-small">(${escape(`${profileSystemName(s.system)}|${s.code}`)})</span>`
-    : escape(`${profileSystemName(s.system)}|${s.code}`)) + escape(cardSuffix(s));
+    : escape(`${profileSystemName(s.system)}|${s.code}`)) +
+    ((s.checks || []).length ? ` <span class="ips-small">- ${escape(s.checks.map(c => SECTION_CHECK_WORDS[c]).join(', '))}</span>` : '');
   const e = shape.entry;
   let entry = '';
   if (e && e.valueSet !== undefined) {
     const title = typeof titleOf === 'function' ? titleOf(e.valueSet) : null;
     entry = `Code is in <b>${escape(title || e.valueSet)}</b>` + (title ? ` <span class="ips-small">(${escape(e.valueSet)})</span>` : '') + escape(cardSuffix(e));
   } else if (e) {
-    entry = `Code is <b>${escape(`${profileSystemName(e.system)}|${e.code}`)}</b>` + escape(cardSuffix(e));
+    entry = `Code is <b>${escape(`${profileSystemName(e.system)}|${e.code}`)}</b>` + displayOf(codeDisplay, e.system, e.code) + escape(cardSuffix(e));
   }
   return [section, entry];
+}
+
+/**
+ * A code's display, from the terminology server (ctx.codeDisplay, when there is one), to put
+ * after the code: the rules only say system and code, and a code alone says little to a reader.
+ */
+function displayOf(codeDisplay, system, code, version) {
+  const display = typeof codeDisplay === 'function' && system && code ? codeDisplay(system, code, version) : null;
+  return display ? ` <span class="ips-small">${escape(display)}</span>` : '';
+}
+
+/**
+ * The codings a profile's rules name by system and code - a section's entry, a rule's resource
+ * set, a category - for the profile page to look up their displays.
+ * @param {Array<{expression: string}>} constraints
+ * @returns {Array<{system: string, code: string, version?: string}>}
+ */
+function profileCodings(constraints) {
+  const out = [];
+  for (const c of constraints || []) {
+    const expression = c.expression || '';
+    const kind = profiles.kindOf(expression);
+    if (kind === 'section') {
+      const e = profiles.parseShape(expression)?.entry;
+      if (e && e.valueSet === undefined && e.system && e.code) {
+        out.push({ system: e.system, code: e.code });
+      }
+    } else if (kind === 'resource') {
+      const r = profiles.parseResourceShape(expression);
+      if (!r) {
+        continue;
+      }
+      if (r.valueSet === undefined && r.system && r.code) {
+        out.push({ system: r.system, code: r.code });
+      }
+      const m = CATEGORY_TAIL.exec((r.rest || '').trim());
+      if (m) {
+        const { system, code, version } = categoryOf(m);
+        out.push(version !== undefined ? { system, code, version } : { system, code });
+      }
+    }
+  }
+  return out;
 }
 
 /** The resources a rule is about, as a plural: MedicationAdministrations, or Any resource. */
@@ -1964,6 +2241,12 @@ function resourceTypePlural(type) {
 const STR_ARG = "\\s*'((?:[^'\\\\]|\\\\.)*)'\\s*";
 const NAME = '[A-Za-z][A-Za-z0-9_]*';
 const allOf = (body) => new RegExp(`^\\.\\s*(?:${body}|all\\s*\\(\\s*${body}\\s*\\))$`);
+const CATEGORY_TAIL = allOf(`category\\s*\\.\\s*hasCoding\\s*\\(${STR_ARG},${STR_ARG}(?:,${STR_ARG})?\\)`);
+/** The coding a category tail (CATEGORY_TAIL) names. */
+function categoryOf(m) {
+  const [system, code, version] = (m[1] !== undefined ? [m[1], m[2], m[3]] : [m[4], m[5], m[6]]).map(x => x === undefined ? undefined : unescapeArg(x));
+  return { system, code, version };
+}
 const TAILS = [
   [/^\.\s*exists\s*\(\s*\)$/, () => 'Must be present somewhere'],
   [/^\.\s*all\s*\(\s*sameSubject\s*\(\s*\)\s*\)$/, () => 'Patient must match the Document'],
@@ -1972,9 +2255,9 @@ const TAILS = [
     const title = typeof ctx.profileTitle === 'function' ? ctx.profileTitle(url) : null;
     return `Conform to <b>${escape(title || url)}</b>` + (title ? ` <span class="ips-small">(${escape(url)})</span>` : '');
   }],
-  [allOf(`category\\s*\\.\\s*hasCoding\\s*\\(${STR_ARG},${STR_ARG}(?:,${STR_ARG})?\\)`), (m) => {
-    const [system, code, version] = (m[1] !== undefined ? [m[1], m[2], m[3]] : [m[4], m[5], m[6]]).map(x => x === undefined ? undefined : unescapeArg(x));
-    return `Has category <b>${escape(`${profileSystemName(system)}|${code}`)}</b>` + (version !== undefined ? ` <span class="ips-small">(version ${escape(version)})</span>` : '');
+  [CATEGORY_TAIL, (m, ctx) => {
+    const { system, code, version } = categoryOf(m);
+    return `Has category <b>${escape(`${profileSystemName(system)}|${code}`)}</b>` + displayOf(ctx.codeDisplay, system, code, version) + (version !== undefined ? ` <span class="ips-small">(version ${escape(version)})</span>` : '');
   }],
   // an element, or an element's element (no deeper): Must have an x, Must have an x.y
   [new RegExp(`^\\.\\s*(${NAME})\\s*(?:\\.\\s*(${NAME})\\s*)?\\.\\s*exists\\s*\\(\\s*\\)$`), (m) => {
@@ -1996,7 +2279,7 @@ function resourceColumns(rshape, ctx) {
     const title = typeof titleOf === 'function' ? titleOf(rshape.valueSet) : null;
     which = `Code is in <b>${escape(title || rshape.valueSet)}</b>` + (title ? ` <span class="ips-small">(${escape(rshape.valueSet)})</span>` : '');
   } else {
-    which = `Code is <b>${escape(`${profileSystemName(rshape.system)}|${rshape.code}`)}</b>`;
+    which = `Code is <b>${escape(`${profileSystemName(rshape.system)}|${rshape.code}`)}</b>` + displayOf(ctx.codeDisplay, rshape.system, rshape.code);
   }
   const set = `${escape(resourceTypePlural(rshape.type))} where ${which}`;
   const rest = rshape.rest.trim();
@@ -2009,10 +2292,78 @@ function resourceColumns(rshape, ctx) {
   return [set, `<code>${escape(rest)}</code>`];
 }
 
+// how a guided input question's type is shown
+const QUESTION_TYPE_WORDS = { display: 'text to show', boolean: 'yes/no', quantity: 'quantity', date: 'date', choice: 'choice' };
+
+/** A Coding as the profile page shows one: system|code, with its display, if it has one. */
+function codingText(c) {
+  return isObject(c) ? escape(`${profileSystemName(c.system)}|${c.code}`) + (c.display ? ` <span class="ips-small">${escape(c.display)}</span>` : '') : '';
+}
+
+/**
+ * The profile's guided input, as a table grouped by section (the IPS sections in their order,
+ * then the others as they first appear): Section | Questions | Resource | Code. The administrator
+ * gets Edit, Delete and up and down (within a section) on each, and an Add button.
+ */
+function guidedInput(sd, ctx, admin) {
+  const guides = profiles.guidesOf(sd);
+  if (!guides.length && !admin) {
+    return '';
+  }
+  const url = `${escape(ctx.base)}/StructureDefinition/${escape(sd.id)}`;
+  let h = '<div class="ips-pf-part-head" id="guided-input"><h4>Guided input</h4>' +
+    (admin ? '<button type="button" class="btn btn-default ips-pf-add-guide">Add guided input</button>' : '') + '</div>';
+  if (!guides.length) {
+    return h + '<p class="ips-small">No guided input yet: questions for the people filling a document in, about a section.</p>';
+  }
+  h += `<table class="table table-sm ips-table ips-pf-guides"><tr><th>Section</th><th>Questions</th><th>Resource</th><th>Code</th>${admin ? '<th class="ips-pf-actions"></th>' : ''}</tr>`;
+  for (const group of profiles.guideGroups(guides, SECTION_ORDER.map(x => x[0]))) {
+    const s = group.section || {};
+    const named = s.system === LOINC ? profiles.IPS_SECTIONS.find(x => x.code === s.code) : null;
+    const section = named ? `${escape(named.title)} <span class="ips-small">(${escape(`${profileSystemName(s.system)}|${s.code}`)})</span>` : codingText(s);
+    group.guides.forEach(({ guide, index }, k) => {
+      const questions = '<ul class="ips-pf-questions">' + guide.questions.map(q => `<li>${escape(q.text)} <span class="ips-small">(${escape(QUESTION_TYPE_WORDS[q.type] || q.type)}` +
+        (q.type === 'choice' ? `: ${escape(q.answers.map(a => a.display || a.code).join(', '))}` : '') +
+        (q.type === 'quantity' && q.units.length ? `, in ${escape(q.units.map(u => u.code).join(', '))}` : '') + ')</span></li>').join('') + '</ul>';
+      const resource = guide.resource ? escape(profiles.GUIDE_RESOURCES.find(r => r.code === guide.resource)?.label || guide.resource) : '';
+      const move = (dir, label, title) => `<form method="post" action="${url}/guide/${index}/move" class="ips-inline">${csrfField(ctx.csrf)}<input type="hidden" name="direction" value="${dir}"/>` +
+        `<button type="submit" class="btn btn-default ips-btn" title="${title}" aria-label="${title}">${label}</button></form>`;
+      const actions = !admin ? '' : `<td class="ips-pf-actions" data-guide="${index}">` +
+        '<button type="button" class="btn btn-default ips-btn ips-pf-edit-guide">Edit</button> ' +
+        `<form method="post" action="${url}/guide/${index}/delete" class="ips-inline" data-confirm="Delete this guided input?">${csrfField(ctx.csrf)}` +
+        '<button type="submit" class="btn btn-default ips-btn">Delete</button></form>' +
+        (k > 0 ? ' ' + move('up', '&uarr;', 'Move up') : '') + (k < group.guides.length - 1 ? ' ' + move('down', '&darr;', 'Move down') : '') + '</td>';
+      h += '<tr>' + (k === 0 ? `<td rowspan="${group.guides.length}">${section}</td>` : '') +
+        `<td>${questions}</td><td>${resource}</td><td>${codingText(guide.code)}</td>${actions}</tr>`;
+    });
+  }
+  return h + '</table>';
+}
+
 /**
  * A clinical profile: the same page for everyone. The administrator also gets add, edit and
  * delete on each row (a row at a time, the script edits it in place), and the full editor.
  */
+/**
+ * A clinical profile's description (StructureDefinition.description: its intent, and where its
+ * content comes from), rendered from the markdown; for the administrator, its editor.
+ */
+function profileDescription(sd, ctx, admin, url) {
+  const md = profiles.descriptionOf(sd);
+  let h = md ? `<div class="ips-patient-comment ips-pf-description">${markdownHtml(md)}</div>` : '';
+  if (admin) {
+    h += `<details class="ips-pf-describe"${md ? '' : ' open'}><summary class="ips-small">${md ? 'Edit the description' : 'This profile has no description: write one'}</summary>` +
+      `<form method="post" action="${url}/description">${csrfField(ctx.csrf)}`;
+    h += markdownField(ctx, {
+      prefix: 'pf-desc', name: 'description', value: md, max: profiles.MAX_DESCRIPTION, rows: 8, noun: 'description',
+      label: 'What the profile is for, and where its content comes from, in <a href="https://commonmark.org/help/">markdown</a> - pure markdown: no HTML is allowed. ' +
+        'Saving it empty removes the description.'
+    });
+    h += '<div style="margin: 6px 0 12px 0"><button type="submit" class="btn btn-primary">Save description</button></div></form></details>';
+  }
+  return h;
+}
+
 function renderProfile(sd, ctx, editor = null) {
   const base = escape(ctx.base);
   const url = `${base}/StructureDefinition/${escape(sd.id)}`;
@@ -2022,9 +2373,12 @@ function renderProfile(sd, ctx, editor = null) {
     `<div class="ips-facts">Clinical profile on Bundle &nbsp;&middot;&nbsp; <code>${escape(sd.url)}</code> &nbsp;&middot;&nbsp; updated ${escape(dateOnly(sd.date))}</div></div>`;
   h += '<div class="ips-actions-line">' +
     `<a class="btn btn-default" href="${url}?download=1">Download JSON</a>` +
-    (admin ? ` <a class="btn btn-default" href="${url}/edit">Edit all</a> ` +
-      `<form method="post" action="${url}/delete" class="ips-inline" data-confirm="${escape(`Delete the clinical profile ${sd.title}?`)}">${csrfField(ctx.csrf)}` +
-      '<button type="submit" class="btn btn-default">Delete profile</button></form>' : '') + '</div>';
+    (admin ? ` <form method="post" action="${url}/delete" class="ips-inline" data-confirm="${escape(`Delete the clinical profile ${sd.title}?`)}">${csrfField(ctx.csrf)}` +
+      '<button type="submit" class="btn btn-default">Delete profile</button></form>' +
+      `<details class="ips-inline ips-pf-rename"><summary class="btn btn-default">Rename</summary><form method="post" action="${url}/title" class="ips-inline">${csrfField(ctx.csrf)}` +
+      `<input type="text" name="title" class="form-control ips-inline" style="width: 22em; display: inline-block" required aria-label="The profile's title" value="${escape(sd.title)}"/> ` +
+      '<button type="submit" class="btn btn-primary">Save</button></form></details>' : '') + '</div>';
+  h += profileDescription(sd, ctx, admin, url);
   const constraints = (sd.differential?.element?.[0]?.constraint || []).filter(c => c && typeof c === 'object');
   // the actions on a row, for the administrator
   const actions = (c) => !admin ? '' : '<td class="ips-pf-actions">' +
@@ -2045,7 +2399,7 @@ function renderProfile(sd, ctx, editor = null) {
     if (kind === 'section') {
       h += `<table class="table table-sm ips-table ips-pf-rule" data-part="${kind}"><tr><th style="width: 40%">Expectation</th><th>Section</th><th>Entry</th>${actionsHead}</tr>`;
       for (const c of these) {
-        const [section, entry] = sectionColumns(profiles.parseShape(c.expression || ''), ctx.valueSetTitle);
+        const [section, entry] = sectionColumns(profiles.parseShape(c.expression || ''), ctx.valueSetTitle, ctx.codeDisplay);
         h += `<tr${rowAttrs(c)}><td>${escape(c.human || '')}</td><td>${section}</td><td>${entry}</td>${actions(c)}</tr>`;
       }
     } else if (kind === 'resource') {
@@ -2065,19 +2419,25 @@ function renderProfile(sd, ctx, editor = null) {
   if (constraints.length === 0 && !admin) {
     h += '<p>This profile has no constraints yet.</p>';
   }
-  h += '<p class="ips-small">Each rule is checked against the document (the Bundle). <code>section(system, code, min, max)</code> finds the sections of the document\'s Composition ' +
-    '(nested ones too) with that code, when there are min..max of them; <code>entry(system, code, min, max)</code> finds a section\'s entries with that code ' +
+  h += guidedInput(sd, ctx, admin);
+  h += '<p class="ips-small">Each rule is checked against the document (the Bundle). <code>section(system, code)</code> finds the section of the document\'s Composition ' +
+    '(nested ones too) with that code, when there is one; <code>isKnown()</code>, <code>hasData()</code> and <code>sameSubject()</code> are what a required section must be - ' +
+    'asked/known (no emptyReason, or nil known), with supporting entries (or an emptyReason), and about the document\'s patient (no focus, or the subject); ' +
+    '<code>entry(system, code, min, max)</code> finds a section\'s entries with that code ' +
     '(their <code>code</code>, <code>medicationCodeableConcept</code> or <code>vaccineCode</code>), when there are min..max of them; ' +
     '<code>resources(system, code, type)</code> finds the resources in the document with that code (of that type, when one is given); ' +
     '<code>entryIn(valueSet, min, max)</code> and <code>resourcesIn(valueSet, type)</code> are the same with a code in a value set, asked of the terminology server. ' +
-    'A cardinality <code>[m..n]</code> after a section or an entry is how many there may be; with none, there must be at least one.</p>';
+    'A cardinality <code>[m..n]</code> after an entry is how many there may be; with none, there must be at least one. ' +
+    'Guided input is questions for the people filling a document in, about a section, kept as a Questionnaire in the profile.</p>';
   if (admin) {
     const cfg = {
-      mode: 'rows', profile: { id: sd.id, title: sd.title, constraints: editor.constraints },
+      mode: 'rows', profile: { id: sd.id, title: sd.title, constraints: editor.constraints, guides: editor.guides },
+      questionTypes: editor.questionTypes, guideResources: editor.guideResources,
       sections: editor.sections, systems: editor.systems, resourceTypes: editor.resourceTypes, sectionSystem: editor.sectionSystem, csrf: ctx.csrf || '',
       parts: PROFILE_PARTS,
       urls: {
         constraint: `${ctx.base}/StructureDefinition/${sd.id}/constraint`,
+        guide: `${ctx.base}/StructureDefinition/${sd.id}/guide`,
         lookup: editor.canLookup ? `${ctx.base}/lookup` : null,
         lookupVs: `${ctx.base}/lookup-vs`
       },
@@ -2089,35 +2449,6 @@ function renderProfile(sd, ctx, editor = null) {
     h += `<script>window.IPS_PROFILE = ${JSON.stringify(cfg).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')};</script>`;
     h += `<script src="${escape(scripts.src(ctx.base, 'profile-editor.js'))}"></script>`;
   }
-  return h;
-}
-
-/** The profile editor (the administrator's): the page carries the profile, the script edits it. */
-function renderProfileEditor(sd, ctx, options) {
-  const base = ctx.base;
-  let h = STYLE + userBar(ctx) + profileCrumbs(ctx, sd ? sd.title : 'New profile');
-  h += `<h3>${sd ? 'Edit clinical profile' : 'New clinical profile'}</h3>`;
-  h += '<p>The title, and the expectations: each a description, and a rule. A rule that a section is there, or that a section has entries with a code, ' +
-    'is a row of the table - the section (one of the IPS sections, or any code), how many there may be, and optionally the code of the entries and how many - ' +
-    'where a cardinality is blank for any number, or <code>min..max</code> (<code>1..1</code>, <code>1..*</code>). A rule about the resources in the document with a code ' +
-    '(<code>Bundle.resources(system, code, type)...</code>) is a row of the second table: the type (or any), the code, and the rest of the rule, as FHIRPath on those resources ' +
-    '(<code>.exists()</code>, <code>.count() = 1</code>, <code>.all(clinicalStatus.coding.code = \'active\')</code>). Entries and resources can be matched by a value set instead of a code: ' +
-    'choose <i>In a value set...</i> as the system, and search for one by title, or paste its canonical. Any other rule is a FHIRPath expression on the document (the Bundle).' +
-    (options.canLookup ? '' : ' (There is no terminology server, so codes can\'t be looked up.)') + '</p>';
-  h += '<noscript><div class="alert alert-warning">The editor needs scripts.</div></noscript>';
-  h += '<div id="ips-profile-editor"></div>';
-  const cfg = {
-    profile: options.profile, sections: options.sections, systems: options.systems, resourceTypes: options.resourceTypes, sectionSystem: options.sectionSystem, csrf: ctx.csrf || '',
-    parts: PROFILE_PARTS,
-    urls: {
-      save: sd ? `${base}/StructureDefinition/${sd.id}` : `${base}/StructureDefinition`,
-      lookup: options.canLookup ? `${base}/lookup` : null,
-      lookupVs: `${base}/lookup-vs`,
-      back: sd ? `${base}/StructureDefinition/${sd.id}` : `${base}/StructureDefinition`
-    }
-  };
-  h += `<script>window.IPS_PROFILE = ${JSON.stringify(cfg).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')};</script>`;
-  h += `<script src="${escape(scripts.src(base, 'profile-editor.js'))}"></script>`;
   return h;
 }
 
@@ -2256,9 +2587,9 @@ function renderView(view, ctx, message) {
       if (projects.length === 0) {
         h += '<p class="ips-small"><i>There are no projects to add the document to.</i></p>';
       } else {
-        h += `<form method="post" action="${vurl}/add" class="ips-view-add"><input type="hidden" name="doc" value="${i}"/>` +
+        h += `<form method="post" action="${vurl}/add" class="ips-view-add">${csrfField(ctx.csrf)}<input type="hidden" name="doc" value="${i}"/>` +
           `<label for="ips-view-project-${i}">Add it to a project</label><select id="ips-view-project-${i}" name="project" required><option value="">(choose)</option>` +
-          projects.map(x => `<option value="${escape(x.code)}">${escape(x.name)}${x.needsToken ? ' (needs a token)' : ''}${x.ai ? ' (AI assessment)' : ''}</option>`).join('') + '</select>' +
+          projects.map(x => `<option value="${escape(x.code)}">${escape(x.name)}${x.label ? ' ' + escape(x.label) : ''}${x.ai ? ' (AI assessment)' : ''}</option>`).join('') + '</select>' +
           `<label for="ips-view-token-${i}">Submission token</label><input type="password" id="ips-view-token-${i}" name="token" autocomplete="off" placeholder="if the project needs one"/>` +
           '<button type="submit" class="btn btn-default">Add</button>' +
           '<div class="ips-small"><b>Adding the document to a project makes it visible to everyone</b>: anyone can list, search and read a project\'s documents. ' +
@@ -2404,23 +2735,174 @@ function renderSource(row, durl, ctx) {
   if (!doc) {
     return h + '<p><i>There is no modified copy of this document: it has not been processed yet.</i></p>';
   }
-  if (ctx.canShare) {
-    // sharing as a QR code: a form each (they work without scripts); with scripts, the
-    // page asks for JSON and shows the code in a panel over the page
-    const which = modified ? 'modified' : 'original';
-    const what = modified ? 'the modified copy of this document' : 'this document';
-    const form = (kind, title, label) => `<form method="post" action="${durl}/share" class="ips-inline ips-share-form">` +
-      `<input type="hidden" name="source" value="${which}"/><input type="hidden" name="kind" value="${kind}"/>` +
-      `<button type="submit" class="btn btn-default" title="${escape(title)}">${label}</button></form>`;
-    h += '<div class="ips-doc-actions">' +
-      form('shl', `A SMART Health Link to ${what}, as a QR code`, 'Share as SHL') +
-      form('vhl', `A Verifiable Health Link (GDHCN) to ${what}, as a QR code`, 'Share as VHL') + '</div>';
-    h += sharePanelScript();
-  }
+  h += documentBanner(durl, modified, { ...ctx, hasComment: !!row.comment });
+  h += '<p class="ips-small">The same downloads and shares can be had from the API, with the ' +
+    '<a href="https://github.com/HealthIntersections/FHIRsmith/blob/main/ips/OperationDefinition-ips-document.json"><code>$document</code></a> operation: ' +
+    `<code>${escape(durl)}/$document</code>.</p>`;
   h += `<pre class="ips-json">${sourceJsonHtml(doc)}</pre>`;
   h += '<div class="ips-explain"><p class="ips-small">Original is the document as it was submitted. Modified is what the processing ended up with: ' +
     'codings added to CodeableConcepts by translation (marked with an extension saying where they came from), the narrative generated by this server, ' +
-    'and an extension on each CodeableConcept recording the terminology check. The original is never changed. Either can be shared, as a SMART Health Link or a Verifiable Health Link.</p></div>';
+    'and an extension on each CodeableConcept recording the terminology check. The original is never changed. Either can be downloaded (as JSON, a ZIP, or a PDF with the document attached), or shared, as a SMART Health Link or a Verifiable Health Link.</p></div>';
+  return h;
+}
+
+/**
+ * The Sign choices on the source view's banner (ctx.signing, from ips.js signingState): the
+ * user (enabled for a logged in user with a key pair of a type signatures.js signs with) and
+ * the system (enabled when it has one). Each disabled choice says why. Shown only when scripts
+ * run: the downloads and shares send the choices from the page
+ */
+function signChoices(ctx) {
+  const s = ctx.signing;
+  if (!s) {
+    return '';
+  }
+  const words = (s.types || []).join(' or ');
+  const choice = (name, label, keyId, why) => `<label class="ips-sign-choice${keyId ? '' : ' ips-sign-off'}">` +
+    `<input type="checkbox" name="${name}"${keyId ? ` data-key="${escape(keyId)}"` : ' disabled'}/> ${label}</label>` +
+    (keyId ? '' : ` <span class="ips-small">(${why})</span>`);
+  let h = '<div class="ips-doc-banner-group ips-sign" hidden><span class="ips-doc-banner-label">Sign document</span>';
+  if (s.user) {
+    h += choice('sign-user', escape(s.user.name), s.user.keyId, `you have no ${escape(words)} key pair: <a href="/keys/mine">make one</a>`) +
+      (s.user.keyId ? ' <span class="ips-small">(the signature names you: your name and email)</span>' : '');
+  } else {
+    h += choice('sign-user', 'You', null, `<a href="${escape(`/auth/login?return=${encodeURIComponent(ctx.here || '/')}`)}">log in</a> to sign as yourself`);
+  }
+  h += ' ' + choice('sign-system', 'System', s.system.keyId, `the system has no ${escape(words)} key pair`);
+  return h + '</div>';
+}
+
+/**
+ * The banner over the source view: what can be done with whichever copy is shown (the original,
+ * or the modified copy) - sign it (signChoices), download it (JSON, a ZIP, or a PDF with the
+ * document attached), and share it as a QR code (when sharing is set up). JSON is a link, and
+ * sharing forms, so they work without scripts; the ZIP and the PDF are made in the browser
+ * (doc-actions.js), so their buttons show only when scripts run, as signing does. With a Sign
+ * choice ticked, each download and share is of a signed copy, made by the server when asked
+ * ({durl}/signed, and the share forms' signUser and signSystem); it isn't kept. When the document
+ * has patient comments, "Include Patient Comments" adds them to each download and share the same
+ * way (comments), after any signing; "Regenerate narrative" (narrative) has the server generate the
+ * narrative first, as the narrative step does
+ */
+function documentBanner(durl, modified, ctx) {
+  const which = modified ? 'modified' : 'original';
+  const what = modified ? 'the modified copy of this document' : 'this document';
+  const jsonUrl = `${durl}?download=1${modified ? '&amp;source=modified' : ''}`;
+  const fileName = `ips-${ctx.projectCode || 'document'}-${ctx.docId}${modified ? '-modified' : ''}`;
+  const vendor = {
+    jspdf: assets.src(ctx.base, 'vendor/jspdf.umd.min.js'), html2canvas: assets.src(ctx.base, 'vendor/html2canvas.min.js'),
+    pdflib: assets.src(ctx.base, 'vendor/pdf-lib.min.js'), zip: assets.src(ctx.base, 'vendor/zip.min.js')
+  };
+  let h = `<div class="ips-doc-banner" data-json="${escape(`${durl}?_format=json${modified ? '&source=modified' : ''}`)}" data-name="${escape(fileName)}" data-vendor="${escape(JSON.stringify(vendor))}"` +
+    ` data-signed="${escape(`${durl}/signed`)}" data-source="${which}" data-csrf="${escape(ctx.csrf || '')}">`;
+  h += signChoices(ctx);
+  // the narrative regenerated, as the narrative view's Generated shows it (before any signing)
+  h += '<div class="ips-doc-banner-group ips-narrative-choice" hidden><label class="ips-sign-choice">' +
+    '<input type="checkbox" name="regenerate-narrative"/> Regenerate narrative</label>' +
+    ' <span class="ips-small">(as the Narrative tab\'s Generated shows it, before signing)</span></div>';
+  // the patient's comments, when there are some: added to each copy after it is signed (not signed)
+  if (ctx.hasComment) {
+    h += '<div class="ips-doc-banner-group ips-comments-choice" hidden><label class="ips-sign-choice">' +
+      '<input type="checkbox" name="include-comments"/> Include Patient Comments</label>' +
+      ' <span class="ips-small">(as the first section, added after signing: they are not signed)</span></div>';
+  }
+  h += '<div class="ips-doc-banner-group"><span class="ips-doc-banner-label">Download</span>' +
+    `<a class="btn btn-default ips-download-json" href="${jsonUrl}" title="${escape(`${what} (FHIR JSON)`)}">JSON</a>` +
+    `<button type="button" class="btn btn-default ips-download" data-kind="zip" title="${escape(`${what}, in a ZIP file`)}" hidden>ZIP</button>` +
+    `<button type="button" class="btn btn-default ips-download" data-kind="pdf" title="${escape(`${what} as a PDF, with the document attached to it`)}" hidden>PDF</button></div>`;
+  if (ctx.canShare) {
+    // sharing as a QR code: a form each (they work without scripts); with scripts, the
+    // page asks for JSON and shows the code in a panel over the page
+    const form = (kind, title, label) => `<form method="post" action="${durl}/share" class="ips-inline ips-share-form">` + csrfField(ctx.csrf) +
+      `<input type="hidden" name="source" value="${which}"/><input type="hidden" name="kind" value="${kind}"/>` +
+      '<input type="hidden" name="signUser" value=""/><input type="hidden" name="signSystem" value=""/><input type="hidden" name="comments" value=""/><input type="hidden" name="narrative" value=""/>' +
+      `<button type="submit" class="btn btn-default" title="${escape(title)}">${label}</button></form>`;
+    h += '<div class="ips-doc-banner-group"><span class="ips-doc-banner-label">Share</span>' +
+      form('shl', `A SMART Health Link to ${what}, as a QR code`, 'SHL') +
+      form('vhl', `A Verifiable Health Link (GDHCN) to ${what}, as a QR code`, 'VHL') + '</div>';
+  }
+  h += '<div class="ips-doc-banner-message" role="status"></div></div>';
+  if (ctx.canShare) {
+    h += sharePanelScript();
+  }
+  h += `<script src="${escape(scripts.src(ctx.base, 'doc-actions.js'))}"></script>` + `<script>
+(function () {
+  var banner = document.querySelector('.ips-doc-banner');
+  if (!banner || !window.IpsDocActions) { return; }
+  var message = banner.querySelector('.ips-doc-banner-message');
+  var vendor = JSON.parse(banner.getAttribute('data-vendor'));
+  var sign = banner.querySelector('.ips-sign');
+  var signUser = banner.querySelector('[name=sign-user]');
+  var signSystem = banner.querySelector('[name=sign-system]');
+  var comments = banner.querySelector('[name=include-comments]');
+  var narrative = banner.querySelector('[name=regenerate-narrative]');
+  if (sign) { sign.hidden = false; }
+  if (narrative) { banner.querySelector('.ips-narrative-choice').hidden = false; }
+  if (comments) { banner.querySelector('.ips-comments-choice').hidden = false; }
+  function signing() {
+    return { user: !!(signUser && signUser.checked), system: !!(signSystem && signSystem.checked), comments: !!(comments && comments.checked), narrative: !!(narrative && narrative.checked) };
+  }
+  // the share forms send the choices too
+  function syncShares() {
+    var s = signing();
+    banner.querySelectorAll('.ips-share-form').forEach(function (f) {
+      f.querySelector('[name=signUser]').value = s.user ? '1' : '';
+      f.querySelector('[name=signSystem]').value = s.system ? '1' : '';
+      f.querySelector('[name=comments]').value = s.comments ? '1' : '';
+      f.querySelector('[name=narrative]').value = s.narrative ? '1' : '';
+    });
+  }
+  [signUser, signSystem, comments, narrative].forEach(function (c) { if (c) { c.addEventListener('change', syncShares); } });
+  syncShares();
+  // the document as JSON text: as stored, or a copy the server makes now (signed, with the patient's comments)
+  function documentJson() {
+    var s = signing();
+    var req = s.user || s.system || s.comments || s.narrative
+      ? fetch(banner.getAttribute('data-signed'), { method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/fhir+json', 'X-CSRF-Token': banner.getAttribute('data-csrf') },
+        body: JSON.stringify({ source: banner.getAttribute('data-source'), user: s.user, system: s.system, comments: s.comments, narrative: s.narrative }) })
+      : fetch(banner.getAttribute('data-json'), { headers: { Accept: 'application/fhir+json' }, credentials: 'same-origin' });
+    return req.then(function (r) {
+      return r.text().then(function (t) {
+        if (!r.ok) { var m = 'HTTP ' + r.status; try { m = JSON.parse(t).error || m; } catch (e) { /* not JSON */ } throw new Error(m); }
+        return t;
+      });
+    });
+  }
+  function fileName() {
+    var s = signing();
+    return banner.getAttribute('data-name') + (s.user || s.system ? '-signed' : '');
+  }
+  function run(kind, button) {
+    var label = kind.toUpperCase();
+    if (button) { button.disabled = true; }
+    var s = signing();
+    message.textContent = (s.narrative ? 'Generating the narrative, and making the ' : s.user || s.system ? 'Signing, and making the ' : 'Making the ') + label + '...';
+    documentJson()
+      .then(function (json) {
+        return window.IpsDocActions.download(kind, { json: json, bundle: JSON.parse(json), name: fileName(), vendor: vendor });
+      })
+      .then(function () { message.textContent = ''; })
+      .catch(function (e) { message.textContent = 'The ' + label + ' could not be made: ' + e.message; })
+      .finally(function () { if (button) { button.disabled = false; } });
+  }
+  // JSON is a link (it works without scripts); signed, it is made here
+  var jsonLink = banner.querySelector('.ips-download-json');
+  if (jsonLink) {
+    jsonLink.addEventListener('click', function (e) {
+      var s = signing();
+      if (s.user || s.system || s.comments || s.narrative) {
+        e.preventDefault();
+        run('json', null);
+      }
+    });
+  }
+  banner.querySelectorAll('.ips-download').forEach(function (b) {
+    b.hidden = false;
+    b.addEventListener('click', function () { run(b.getAttribute('data-kind'), b); });
+  });
+})();
+</script>`;
   return h;
 }
 
@@ -2443,15 +2925,15 @@ function entryAnchor(entry) {
  */
 function sourceJsonHtml(doc) {
   if (!isObject(doc) || !Array.isArray(doc.entry) || doc.entry.length === 0) {
-    return escape(JSON.stringify(doc, null, 2));
+    return escape(fhirJson.stringify(doc, null, 2));
   }
   // each entry's place is held by a marker string, replaced by the entry - indented to fit - in its span
   const markers = doc.entry.map((e, i) => `\u0000entry${i}\u0000`);
-  const json = escape(JSON.stringify({ ...doc, entry: markers }, null, 2));
+  const json = escape(fhirJson.stringify({ ...doc, entry: markers }, null, 2));
   // (escape() has made the marker's quotes &quot;)
   return json.replace(/^( *)(?:"|&quot;)\\u0000entry(\d+)\\u0000(?:"|&quot;)(,?)$/gm, (m, indent, n, comma) => {
     const entry = doc.entry[Number(n)];
-    const body = escape(JSON.stringify(entry, null, 2)).split('\n').map((l, i) => (i === 0 ? l : indent + l)).join('\n');
+    const body = escape(fhirJson.stringify(entry, null, 2)).split('\n').map((l, i) => (i === 0 ? l : indent + l)).join('\n');
     const anchor = entryAnchor(entry);
     return indent + (anchor ? `<span class="ips-entry" id="${escape(anchor)}">${body}</span>` : body) + comma;
   });
@@ -2532,9 +3014,10 @@ const VIEWS = [
   ['translation', 'Translation'],
   ['terminology', 'Terminology'],
   ['validation', 'Validation'],
-  ['national', 'National Profiles'],
+  ['national', 'Jurisdictions'],
   ['profiles', 'Clinical Profiles'],
-  ['ai', 'AI Assessment'],
+  ['ai', 'AI Check'],
+  ['comments', 'Patient Comments'],
   ['source', 'Source']
 ];
 
@@ -2593,15 +3076,16 @@ function stepState(row, step) {
 
 // each step as the pipeline shows it, and the view that shows its work (as a query)
 const STEP_LABELS = {
+  signatures: ['Signatures', 'view=analysis'],
   nationality: ['Jurisdiction', 'view=analysis'],
   analysis: ['Analysis', 'view=analysis'],
   translate: ['Translate', 'view=translation'],
   narrative: ['Narrative', 'view=narrative&narrative=generated'],
   validation: ['Validation', 'view=validation'],
-  national: ['National Profiles', 'view=national'],
+  national: ['Jurisdictions', 'view=national'],
   terminology: ['Terminology', 'view=terminology'],
   profiles: ['Clinical Profiles', 'view=profiles'],
-  ai: ['AI Assessment', 'view=ai'],
+  ai: ['AI Check', 'view=ai'],
   reports: ['Reports', null]
 };
 
@@ -2636,13 +3120,16 @@ function renderDocument(project, row, view, ctx) {
     (row.patient_birth ? `, born ${escape(row.patient_birth)}` : '') + '</div>';
   h += '<div class="ips-facts">' +
     (row.comp_date ? `Document date ${escape(row.comp_date)} &nbsp;|&nbsp; ` : '') +
-    `Received ${escape(row.received)} (${escape(row.source)}) &nbsp;|&nbsp; ${row.size.toLocaleString()} bytes` +
-    ` &nbsp;|&nbsp; <a href="${durl}?_format=json">FHIR JSON</a> &nbsp;|&nbsp; <a href="${durl}?download=1">Download</a></div>`;
+    `Received ${escape(row.received)} (${escape(row.source)})${row.submitted_by ? ` from ${escape(row.submitted_by)}` : ''} &nbsp;|&nbsp; ${row.size.toLocaleString()} bytes` +
+    ` &nbsp;|&nbsp; <a href="${durl}?_format=json">FHIR JSON</a></div>`;
   if (row.patient_id) {
     h += `<div class="ips-facts">Patient <a href="${purl}/Patient/${row.patient_id}">#${row.patient_id}</a>` +
       (row.match ? `: ${escape(MATCH_WORDS[row.match.method] || row.match.method)}${row.match.method === 'new' && row.match.detail !== 'Not seen before' ? ` - ${escape(row.match.detail.replace(/^Not seen before \((.*)\)$/, '$1'))}` : ''}` : '') + '</div>';
   }
-  h += '</div></div>';
+  h += '</div>';
+  // how old the document is, to the right of who and what
+  h += `<div class="ips-banner-age"><div class="ips-banner-age-label">Document age</div>${documentAgeMarker(row.bundle, Date.now(), true)}</div>`;
+  h += '</div>';
 
   // the steps, then (on a line of their own) what can be done
   h += '<div class="ips-steps">' + stepsHtml(row, ctx, durl) + '</div>';
@@ -2665,7 +3152,7 @@ function renderDocument(project, row, view, ctx) {
   } else if (view === 'analysis') {
     h += renderAnalysis(row, { canManage: ctx.canManage });
   } else if (view === 'source') {
-    h += renderSource(row, durl, ctx);
+    h += renderSource(row, durl, { ...ctx, projectCode: project.code, docId: row.id });
   } else if (view === 'terminology') {
     // the analysed copy carries the checks; the concepts are the same
     h += renderTerminology(row.analysed || row.bundle, { ...ctx, analysed: !!row.analysed, docUrl: durl });
@@ -2675,6 +3162,8 @@ function renderDocument(project, row, view, ctx) {
     h += renderProfileChecks(row, { base: ctx.base, canManage: ctx.canManage });
   } else if (view === 'ai') {
     h += renderAi(row, { canManage: ctx.canManage });
+  } else if (view === 'comments') {
+    h += renderPatientComments(row, { ...ctx, docUrl: durl });
   } else if (view === 'validation') {
     h += renderValidation(row, { level: ctx.level, docUrl: durl, canManage: ctx.canManage });
   } else if (view === 'national') {
@@ -2983,7 +3472,7 @@ function renderProjectReport(project, report, out, problem, errors, ctx, maxRows
 
 module.exports = {
   analysisOk,
-  renderHome, renderLogin, renderProjects, renderUsers, renderProject, renderSubmit, renderSettings, renderDocument,
-  assembledNarrative, renderStructure, renderAnalysis, renderTerminology, renderTranslation, renderGenerated, renderAi, renderValidation, renderNational, renderShare, renderCompose, renderComposeChoice, renderPatientEditor, renderPatients, renderPatient, renderProfileChecks,
-  renderProfiles, renderProfile, renderProfileEditor, renderNationalProfiles, renderReports, renderReportDefinition, renderReportEditor, renderProjectReports, renderProjectReport, renderQueue, renderViewerStart, renderView, VIEWS, viewOf
+  renderHome, renderProjects, renderProject, renderSubmit, renderSettings, renderDocument,
+  assembledNarrative, renderStructure, renderAnalysis, renderTerminology, renderTranslation, renderGenerated, renderAi, renderPatientComments, PATIENT_COMMENT_MAX, renderValidation, renderNational, renderShare, renderCompose, renderComposeChoice, renderPatientEditor, renderPatients, renderPatient, renderProfileChecks,
+  renderProfiles, renderProfile, profileCodings, renderNationalProfiles, renderReports, renderReportDefinition, renderReportEditor, renderProjectReports, renderProjectReport, renderQueue, renderViewerStart, renderView, VIEWS, viewOf
 };

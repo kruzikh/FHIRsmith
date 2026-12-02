@@ -12,6 +12,13 @@
  * changes, the server builds the document from it (ips/composer.js) and says whether it is a
  * minimal IPS yet; the document actions (doc-actions.js) offer to submit, download or share
  * it once it is. A document file, or a test patient, can be loaded into the editor.
+ *
+ * Started with a clinical profile (cfg.guidance: profiles.js editorGuidance), the profile's
+ * section rules narrow each section's choices - a section it has rules for can't be left out,
+ * hasData() (or an entry rule) rules out narrative, an entry rule rules out empty, isKnown()
+ * leaves nil known as the only reason to be empty - and its guided input is shown at the head of
+ * each section: a list of guides, each one's questions in order with their inputs, which can be
+ * dismissed. What is answered, and what is dismissed, is kept in the model (model.guidance).
  */
 (function () {
   'use strict';
@@ -22,11 +29,30 @@
   var model = cfg.model || loadDraft() || emptyModel();
   var open = {};
   var dirty = false;
+  var guidance = cfg.guidance || null;
+  var LOINC = 'http://loinc.org';
 
   function emptyModel() {
     var m = { patient: {}, document: {}, sections: {} };
-    schema.sections.forEach(function (s) { m.sections[s.key] = { mode: s.required ? 'data' : 'omit', rows: s.required ? [{}] : [] }; });
+    schema.sections.forEach(function (s) { m.sections[s.key] = { mode: s.required ? 'data' : 'omit', rows: s.required ? [newRow(s)] : [] }; });
     return m;
+  }
+  /** A new row: empty, but for the fields the form stamps (a Condition's recordedDate: now). */
+  function newRow(def) {
+    var row = {};
+    def.fields.forEach(function (f) { if (f.stamp) { row[f.name] = new Date().toISOString(); } });
+    return row;
+  }
+  /**
+   * Whether a row has nothing in it but what the form put there itself - stamps, and the defaults
+   * it fills in as it draws the row: the blank row a section starts with.
+   */
+  function isBlank(def, row) {
+    return Object.keys(row).every(function (k) {
+      var f = def.fields.filter(function (x) { return x.name === k; })[0];
+      var v = row[k];
+      return (f && (f.stamp || (f.default !== undefined && v === f.default))) || v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0) || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0);
+    });
   }
   function loadDraft() {
     try { var d = localStorage.getItem(draftKey); return d ? JSON.parse(d) : null; } catch (e) { return null; }
@@ -157,6 +183,233 @@
     ]);
   }
 
+  // ---- a clinical profile's guidance ----
+
+  function guidanceState() { return model.guidance || (model.guidance = { dismissed: {}, answers: {} }); }
+  /** What the profile's section rules ask of a section: {checks, needsEntries, rules}, or null. */
+  function sectionRules(system, code) { return guidance && guidance.sections[system + '|' + code] || null; }
+  function sectionGuides(system, code) {
+    return guidance ? guidance.guides.filter(function (g) { return g.section.system === system && g.section.code === code; }) : [];
+  }
+  /** The choices a section's rules don't allow: mode -> why. */
+  function modesOff(rules) {
+    var off = {};
+    if (!rules) { return off; }
+    off.omit = 'The clinical profile needs this section';
+    if (rules.needsEntries) {
+      off.narrative = off.empty = 'The clinical profile needs entries in this section';
+    } else if (rules.checks.indexOf('hasData') >= 0) {
+      off.narrative = 'The clinical profile needs this section to have entries, or say why it is empty';
+    }
+    return off;
+  }
+  function codingKey(c) { return c.system + '|' + c.code; }
+  /** A question's input, at the end of its text: the answer is kept in the model by linkId. */
+  function guideInput(q) {
+    var answers = guidanceState().answers;
+    var cls = 'form-control ips-ed-input ips-ed-g-input';
+    var keep = function (v) { answers[q.linkId] = v; saveDraft(); };
+    var select = function (options, value) {
+      var sel = el('select', { class: cls, 'aria-label': q.text }, [el('option', { value: '', text: '' })]);
+      options.forEach(function (o) { sel.appendChild(el('option', { value: o[0], text: o[1] })); });
+      sel.value = value || '';
+      sel.addEventListener('change', function () { keep(sel.value); });
+      return sel;
+    };
+    if (q.type === 'boolean') {
+      return select([['yes', 'Yes'], ['no', 'No']], answers[q.linkId]);
+    }
+    if (q.type === 'choice') {
+      return select(q.answers.map(function (a) { return [codingKey(a), a.display || a.code]; }), answers[q.linkId]);
+    }
+    if (q.type === 'date') {
+      var d = el('input', { type: 'text', class: cls, placeholder: 'YYYY-MM-DD', size: 10, 'aria-label': q.text });
+      d.value = answers[q.linkId] || '';
+      d.addEventListener('input', function () { keep(d.value); });
+      return d;
+    }
+    // a quantity: the value, and its unit (one of the guide's units, or any)
+    var qv = answers[q.linkId] && typeof answers[q.linkId] === 'object' ? answers[q.linkId] : (answers[q.linkId] = {});
+    var value = el('input', { type: 'text', class: cls + ' ips-ed-g-qty', placeholder: 'value', 'aria-label': q.text });
+    value.value = qv.value || '';
+    value.addEventListener('input', function () { qv.value = value.value; saveDraft(); });
+    var unit;
+    if (q.units.length) {
+      unit = el('select', { class: cls, 'aria-label': q.text + ' (unit)' });
+      q.units.forEach(function (u) { unit.appendChild(el('option', { value: codingKey(u), text: u.display || u.code })); });
+      if (!qv.unit) { qv.unit = codingKey(q.units[0]); }
+      unit.value = qv.unit;
+      unit.addEventListener('change', function () { qv.unit = unit.value; saveDraft(); });
+    } else {
+      unit = el('input', { type: 'text', class: cls + ' ips-ed-g-qty', placeholder: 'unit', 'aria-label': q.text + ' (unit)' });
+      unit.value = qv.unit || '';
+      unit.addEventListener('input', function () { qv.unit = unit.value; saveDraft(); });
+    }
+    return el('span', {}, [value, unit]);
+  }
+  // ---- applying a guide's answers: a row in its section, made by the guide's resource (type:class) ----
+
+  var guideNotes = {};
+  function blank(v) { return v === undefined || v === null || v === '' || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0); }
+  function codingOf(c) {
+    var out = { system: c.system, code: c.code };
+    if (c.display) { out.display = c.display; }
+    return out;
+  }
+  function sameCoding(a, b) { return !!(a && b && a.system === b.system && a.code === b.code); }
+  /**
+   * The other answers, into the row's fields: a question's definition (Condition.onset[x]) names a
+   * field by its path; a date goes into a date field, a choice into a coded field, or a select that
+   * has the code. Anything else - no definition, no such field, a value that doesn't fit - is skipped.
+   */
+  function fillFromAnswers(def, row, g) {
+    var answers = guidanceState().answers;
+    g.questions.slice(1).forEach(function (q) {
+      var v = answers[q.linkId];
+      if (q.type === 'display' || !q.definition || blank(v)) { return; }
+      var f = def.fields.filter(function (x) { return x.path && !x.hidden && def.resourceType + '.' + x.path === q.definition; })[0];
+      if (!f) { return; }
+      if (q.type === 'date' && f.type === 'date' && /^\d{4}(-\d\d(-\d\d)?)?$/.test(String(v).trim())) {
+        row[f.name] = String(v).trim();
+      } else if (q.type === 'choice') {
+        var a = q.answers.filter(function (x) { return codingKey(x) === v; })[0];
+        if (!a) { return; }
+        if (f.type === 'code') {
+          row[f.name] = f.list ? [codingOf(a)] : codingOf(a);
+        } else if (f.type === 'select' && (!f.system || f.system === a.system) && f.options.some(function (o) { return o.code === a.code; })) {
+          row[f.name] = a.code;
+        }
+      }
+    });
+  }
+  // what each kind of resource makes of the answers, from the first (yes/no) one: a row, or null
+  var APPLIERS = {
+    'Condition:problem': function (def, g, yes) {
+      if (def.resourceType !== 'Condition') { return null; }
+      var row = newRow(def);
+      row.code = codingOf(g.code);
+      row.clinicalStatus = yes ? 'active' : 'inactive';
+      row.verificationStatus = yes ? 'confirmed' : 'refuted';
+      fillFromAnswers(def, row, g);
+      return row;
+    }
+  };
+  /**
+   * Apply a guide: its first question (yes/no) answered, make the row its resource makes, and put it
+   * in the section - in place of the row the guide made before, or of the section's blank row, or
+   * as the next entry - then mark the guide handled.
+   */
+  function applyGuide(g) {
+    var st = guidanceState();
+    var first = g.questions[0];
+    var answer = st.answers[first.linkId];
+    var def = g.section.system === LOINC ? schema.sections.filter(function (d) { return d.code === g.section.code; })[0] : null;
+    var make = APPLIERS[g.resource];
+    if (answer !== 'yes' && answer !== 'no') {
+      guideNotes[g.key] = 'Answer "' + first.text + '" first';
+    } else if (!def || !make || !g.code) {
+      guideNotes[g.key] = 'This can\'t be applied in this section';
+    } else {
+      var row = make(def, g, answer === 'yes');
+      if (!row) {
+        guideNotes[g.key] = 'This can\'t be applied in this section';
+      } else {
+        row._guide = g.key;
+        var s = section(def.key);
+        var rows = s.rows || (s.rows = []);
+        var mine = rows.map(function (r) { return r._guide; }).indexOf(g.key);
+        if (mine >= 0) {
+          rows[mine] = row;
+        } else if (s.mode !== 'data' && rows.length === 0) {
+          rows.push(row);
+        } else if (rows.length === 1 && isBlank(def, rows[0])) {
+          rows[0] = row;
+        } else {
+          rows.push(row);
+        }
+        s.mode = 'data';
+        delete guideNotes[g.key];
+        st.dismissed[g.key] = true;
+        open[def.key] = true;
+      }
+    }
+    saveDraft();
+    draw();
+  }
+  /** On opening a document: a guide whose code a Condition in its section already has is handled. */
+  function markHandled() {
+    if (!guidance) { return; }
+    var st = guidanceState();
+    guidance.guides.forEach(function (g) {
+      if (!g.code || g.section.system !== LOINC) { return; }
+      var def = schema.sections.filter(function (d) { return d.code === g.section.code; })[0];
+      if (!def || def.resourceType !== 'Condition') { return; }
+      var s = model.sections[def.key];
+      if (s && (s.rows || []).some(function (r) { return sameCoding(r.code, g.code); })) { st.dismissed[g.key] = true; }
+    });
+  }
+
+  /**
+   * A section's guides, as a list: each one dismiss first, then its questions in order with their
+   * inputs at the end of their text, then Apply (when there is anything to answer). Dismissed, a
+   * guide is greyed out and cut to one line.
+   */
+  function guideList(guides) {
+    var st = guidanceState();
+    return el('ul', { class: 'ips-ed-guides' }, guides.map(function (g) {
+      var dismissed = !!st.dismissed[g.key];
+      var flip = function (e) {
+        e.preventDefault();
+        if (dismissed) { delete st.dismissed[g.key]; } else { st.dismissed[g.key] = true; }
+        saveDraft();
+        draw();
+      };
+      // a button to dismiss it; once dismissed, a tick saying it is handled (which brings it back, clicked)
+      var toggle = dismissed
+        ? el('span', { class: 'ips-ed-guide-handled', title: 'Handled - click to show it again', onclick: flip }, ['\u2713 handled'])
+        : el('button', { type: 'button', class: 'btn btn-default btn-xs ips-ed-guide-dismiss', title: 'Dismiss this: it is handled', onclick: flip }, ['\u2715 Dismiss']);
+      if (dismissed) {
+        var all = g.questions.map(function (q) { return q.text; }).join(' ');
+        return el('li', { class: 'ips-ed-guide ips-ed-guide-dismissed', title: all }, [toggle, ' ', all]);
+      }
+      var parts = [toggle, ' '];
+      var asks = false;
+      g.questions.forEach(function (q) {
+        parts.push(el('span', { class: 'ips-ed-g-text', text: q.text }));
+        if (q.type !== 'display') {
+          asks = true;
+          parts.push(' ', guideInput(q));
+        }
+        parts.push(' ');
+      });
+      if (asks && g.resource) {
+        var can = !!APPLIERS[g.resource];
+        parts.push(el('button', { type: 'button', class: 'btn btn-default btn-xs ips-ed-guide-apply', disabled: !can,
+          title: can ? 'Add what the answers say to the section' : 'Applying answers that make a ' + g.resource + ' is still to come', onclick: function () { applyGuide(g); } }, ['Apply']));
+      }
+      if (guideNotes[g.key]) { parts.push(' ', el('span', { class: 'ips-ed-guide-note', text: guideNotes[g.key] })); }
+      return el('li', { class: 'ips-ed-guide' }, parts);
+    }));
+  }
+  /** Guides for sections this editor doesn't have (the Patient Story, or another code), under their section's title. */
+  function otherGuides() {
+    if (!guidance) { return null; }
+    var known = {};
+    schema.sections.forEach(function (d) { known[LOINC + '|' + d.code] = true; });
+    var others = guidance.guides.filter(function (g) { return !known[g.section.system + '|' + g.section.code]; });
+    if (!others.length) { return null; }
+    var box = el('div', { class: 'ips-ed-other-guides' });
+    var seen = [];
+    others.forEach(function (g) {
+      var k = g.section.system + '|' + g.section.code;
+      if (seen.indexOf(k) >= 0) { return; }
+      seen.push(k);
+      box.appendChild(el('div', { class: 'ips-small' }, [el('b', { text: g.sectionTitle }), ' (a section this editor doesn\'t have)']));
+      box.appendChild(guideList(others.filter(function (x) { return x.section.system + '|' + x.section.code === k; })));
+    });
+    return box;
+  }
+
   // ---- the parts of the page ----
 
   function headerPanel() {
@@ -175,7 +428,7 @@
       el('b', { text: def.label + ' ' + (index + 1) }),
       el('button', { type: 'button', class: 'btn btn-link ips-ed-remove', onclick: function () { s.rows.splice(index, 1); saveDraft(); draw(); } }, ['remove'])
     ]));
-    panel.appendChild(el('div', { class: 'ips-ed-grid' }, def.fields.map(function (f) { return fieldRow(row, f); })));
+    panel.appendChild(el('div', { class: 'ips-ed-grid' }, def.fields.filter(function (f) { return !f.hidden; }).map(function (f) { return fieldRow(row, f); })));
     (def.subs || []).forEach(function (sub) {
       var items = row[sub.name] || (row[sub.name] = []);
       var subPanel = el('div', { class: 'ips-ed-sub' }, [el('div', { class: 'ips-ed-sub-head', text: sub.label })]);
@@ -193,11 +446,14 @@
   function sectionPanel(def) {
     var s = section(def.key);
     if (!s.mode) { s.mode = def.required ? 'data' : 'omit'; }
-    var isOpen = open[def.key] !== undefined ? open[def.key] : (def.required || s.mode !== 'omit');
+    var rules = sectionRules(LOINC, def.code);
+    var guides = sectionGuides(LOINC, def.code);
+    var off = modesOff(rules);
+    var isOpen = open[def.key] !== undefined ? open[def.key] : (def.required || s.mode !== 'omit' || !!rules || guides.length > 0);
     var summary = s.mode === 'data' ? ((s.rows || []).length + ' ' + (s.rows && s.rows.length === 1 ? 'entry' : 'entries')) : s.mode === 'narrative' ? 'narrative' : s.mode === 'empty' ? 'empty' + (s.emptyReason ? ' - ' + (schema.emptyReasons.filter(function (r) { return r.code === s.emptyReason; })[0] || {}).display : '') : 'not included';
     var head = el('div', { class: 'ips-ed-section-head', onclick: function () { open[def.key] = !isOpen; draw(); } }, [
       el('span', { class: 'ips-ed-caret', text: isOpen ? '▾' : '▸' }), ' ',
-      el('b', { text: def.title }), def.required ? el('span', { class: 'ips-small', text: ' (required)' }) : null,
+      el('b', { text: def.title }), def.required ? el('span', { class: 'ips-small', text: ' (required)' }) : (rules ? el('span', { class: 'ips-small', text: ' (required by the profile)' }) : null),
       el('span', { class: 'ips-ed-summary ips-small', text: ' - ' + summary })
     ]);
     var body = el('div', { class: 'ips-ed-section-body', hidden: !isOpen });
@@ -207,14 +463,17 @@
       var id = 'mode-' + def.key + '-' + m[0];
       var radio = el('input', { type: 'radio', name: 'mode-' + def.key, id: id, value: m[0] });
       radio.checked = s.mode === m[0];
-      radio.addEventListener('change', function () { s.mode = m[0]; if (m[0] === 'data' && !(s.rows || []).length) { s.rows = [{}]; } saveDraft(); draw(); });
-      return el('label', { for: id, class: 'ips-ed-mode' }, [radio, ' ' + m[1]]);
+      // a choice the profile doesn't allow: shown (it may be what the document has), but not to be chosen
+      radio.disabled = !!off[m[0]];
+      radio.addEventListener('change', function () { s.mode = m[0]; if (m[0] === 'data' && !(s.rows || []).length) { s.rows = [newRow(def)]; } saveDraft(); draw(); });
+      return el('label', { for: id, class: 'ips-ed-mode' + (off[m[0]] ? ' ips-ed-mode-off' : ''), title: off[m[0]] || null }, [radio, ' ' + m[1]]);
     }));
     body.appendChild(modeBar);
+    if (guides.length) { body.appendChild(guideList(guides)); }
     if (s.mode === 'data') {
       var rows = s.rows || (s.rows = []);
       rows.forEach(function (row, i) { body.appendChild(rowPanel(def, s, row, i)); });
-      body.appendChild(el('button', { type: 'button', class: 'btn btn-default btn-sm', onclick: function () { rows.push({}); saveDraft(); draw(); } }, ['Add ' + def.label.toLowerCase()]));
+      body.appendChild(el('button', { type: 'button', class: 'btn btn-default btn-sm', onclick: function () { rows.push(newRow(def)); saveDraft(); draw(); } }, ['Add ' + def.label.toLowerCase()]));
       if (s.partial) { body.appendChild(el('p', { class: 'ips-small text-warning', text: 'Some of this section\'s entries in the original document are of a kind this editor cannot hold; they are not here.' })); }
     } else if (s.mode === 'narrative') {
       var ta = el('textarea', { class: 'form-control ips-ed-input', rows: 6, placeholder: 'What this section would say; a blank line starts a new paragraph' });
@@ -223,7 +482,11 @@
       body.appendChild(ta);
     } else if (s.mode === 'empty') {
       var sel = el('select', { class: 'form-control ips-ed-input', style: 'max-width: 20em' }, [el('option', { value: '', text: '' })]);
-      schema.emptyReasons.forEach(function (r) { sel.appendChild(el('option', { value: r.code, text: r.display })); });
+      var nilOnly = rules && rules.checks.indexOf('isKnown') >= 0;
+      schema.emptyReasons.forEach(function (r) {
+        sel.appendChild(el('option', { value: r.code, text: r.display, disabled: nilOnly && r.code !== 'nilknown' }));
+      });
+      if (nilOnly) { sel.title = 'The clinical profile needs it known: nil known is the only reason it can be empty'; }
       sel.value = s.emptyReason || '';
       sel.addEventListener('change', function () { s.emptyReason = sel.value; saveDraft(); });
       body.appendChild(sel);
@@ -257,6 +520,7 @@
       .then(function (j) {
         model = j.model;
         open = {};
+        markHandled();
         saveDraft();
         draw();
         loadMessages.innerHTML = '<p class="text-success">Loaded ' + escapeHtml(what) + '. Anything in it the editor cannot hold is not here.</p>';
@@ -307,12 +571,16 @@
     root.appendChild(headerPanel());
     root.appendChild(el('h3', { text: 'Sections' }));
     root.appendChild(el('p', { class: 'ips-small', text: 'The sections in the IPS order; the three the IPS requires are open. For each, enter its entries, write its narrative, or say why it is empty.' }));
+    var others = otherGuides();
+    if (others) { root.appendChild(others); }
     schema.sections.forEach(function (def) { root.appendChild(sectionPanel(def)); });
     root.appendChild(actionsPanel || (actionsPanel = actions()));
     window.scrollTo(0, scroll);
   }
   var actionsPanel = null;
   window.addEventListener('beforeunload', function (e) { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+  // an existing document (Edit on its page): what it already has is handled
+  if (cfg.model) { markHandled(); }
   draw();
   rebuild();
 })();

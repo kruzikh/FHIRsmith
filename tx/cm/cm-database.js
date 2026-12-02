@@ -1,6 +1,6 @@
 const fs = require('fs').promises;
 const sqlite3 = require('sqlite3').verbose();
-const { VersionUtilities } = require('../../library/version-utilities');
+const { VersionUtilities } = require('../../library/fhir/version-utilities');
 const { ConceptMap } = require('../library/conceptmap');
 const { guarded } = require('../library/sqlite-utilities');
 // Key of the row written once the cache has been fully populated (see isComplete)
@@ -417,7 +417,7 @@ class ConceptMapDatabase {
                 conceptMap = new ConceptMap(JSON.parse(row.content));
               } catch (e) {
                 // one unacceptable concept map must not take the rest with it
-                require('../../library/logger').getInstance().child({ module: 'tx' })
+                require('../../library/server/logger').getInstance().child({ module: 'tx' })
                   .warn(`ConceptMap database: skipping ConceptMap ${row.url || row.id}: ${e.message}`);
                 this.cmCount--;
                 continue;
@@ -714,6 +714,12 @@ class ConceptMapDatabase {
 
       switch (name.toLowerCase()) {
         case 'url':
+          // an exact match
+          conditions.push('v.url = ?');
+          params.push(value);
+          break;
+
+        case 'url:below':
           // a left match (case-sensitive): the url starts with the value
           conditions.push('substr(v.url, 1, length(?)) = ?');
           params.push(value, value);
@@ -721,7 +727,7 @@ class ConceptMapDatabase {
 
         case 'url:contains':
           // the url contains the value, without regard to case - what the HTML search form asks
-          // for (see SearchWorker.searchParamsFor)
+          // for too (see SearchWorker.searchParamsFor)
           conditions.push('instr(lower(v.url), lower(?)) > 0');
           params.push(value);
           break;

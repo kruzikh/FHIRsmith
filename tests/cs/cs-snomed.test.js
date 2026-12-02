@@ -26,8 +26,8 @@ const {SnomedImporter} = require("../../tx/importers/import-sct.module");
 const { OperationContext } = require('../../tx/operation-context');
 const {Designations, SearchFilterText} = require("../../tx/library/designations");
 const {TestUtilities} = require("../test-utilities");
-const { Languages } = require('../../library/languages');
-const folders = require('../../library/folder-setup');
+const { Languages } = require('../../library/i18n/languages');
+const folders = require('../../library/server/folder-setup');
 
 // Shared cache file paths and utilities.
 // testCachePath is the scratch location the import test (below) writes/deletes.
@@ -1037,6 +1037,35 @@ describe('SNOMED CT display language selection', () => {
     }
   });
 
+  // The editions with an English language reference set of their own display from it
+  // first, then from the nearer International dialect. The test edition has none of
+  // these national reference sets, so each order is checked against the reference sets
+  // it does have (an Australian edition on it displays GB English, then US).
+  test('Australian, Canadian, New Zealand and Irish editions display from their own English first', () => {
+    const sct = provider.sct;
+    const savedEdition = sct.edition;
+    const savedOrder = sct._dispOrder;
+    const US = 900000000000509007n, GB = 900000000000508004n;
+    const expected = {
+      '32506021000036107': [32570271000036106n, GB, US],  // Australian
+      '20621000087109': [19491000087109n, US, GB],        // Canadian (English)
+      '21000210109': [271000210107n, GB, US],             // New Zealand
+      '11000220105': [21000220103n, GB, US]               // Irish
+    };
+    try {
+      for (const [edition, refsets] of Object.entries(expected)) {
+        sct.edition = edition;
+        sct._dispOrder = null;
+        const have = refsets.map((id) => sct.concepts.findConcept(id)).filter((r) => r.found).map((r) => r.index);
+        expect(have.length).toBeGreaterThan(0);
+        expect(sct._displayRefsetOrder()).toEqual(have);
+      }
+    } finally {
+      sct.edition = savedEdition;
+      sct._dispOrder = savedOrder;
+    }
+  });
+
   test('getDisplayNameEx reports the language the display is actually in', () => {
     const sct = provider.sct;
     const r = sct.concepts.findConcept(11687002n); // Gestational diabetes mellitus
@@ -1045,6 +1074,118 @@ describe('SNOMED CT display language selection', () => {
     expect(ex.term).toBe(sct.getDisplayName(r.index));
     expect(ex.term.length).toBeGreaterThan(0);
     expect(ex.lang).toBe('en');
+  });
+
+  // English dialects. 262797004 has two preferred synonyms in language 'en': 390820015
+  // "Subcapsular liver haematoma" (GB English refset 900000000000508004), stored first, and
+  // 390821016 "Subcapsular liver hematoma" (US English refset 900000000000509007). 35566002
+  // has "Hematoma" (US) stored before "Haematoma" (GB). 64572001 "Disease" is preferred in both.
+  describe('English dialects', () => {
+    let langDefs;
+    beforeAll(async () => {
+      langDefs = await TestUtilities.loadLanguageDefinitions();
+    });
+
+    // the designations the provider reports, and the display each language gets from them
+    async function designationsFor(code, significantOnly) {
+      const { context } = await provider.locate(code);
+      const list = new Designations(langDefs);
+      await provider.designations(context, list, significantOnly);
+      list.source = provider;
+      return list;
+    }
+    async function display(code, lang, significantOnly) {
+      const list = await designationsFor(code, significantOnly);
+      const pd = list.preferredDesignation(lang ? Languages.fromAcceptLanguage(lang, langDefs, false) : null);
+      return pd ? pd.value : null;
+    }
+    const tagged = (list) => list.designations.map(d => d.language.code + ': ' + d.value);
+
+    // run fn as an edition whose display language reference set is GB English (the UK editions)
+    async function asUkEdition(fn) {
+      const sct = provider.sct;
+      const savedEdition = sct.edition;
+      const savedOrder = sct._dispOrder;
+      try {
+        sct.edition = '83821000000107';
+        sct._dispOrder = null;
+        return await fn();
+      } finally {
+        sct.edition = savedEdition;
+        sct._dispOrder = savedOrder;
+      }
+    }
+
+    for (const significantOnly of [true, false]) {
+      const op = significantOnly ? '$expand' : '$lookup';
+
+      test(op + ' designations: en and en-US get the US preferred term whichever synonym is stored first', async () => {
+        for (const lang of [null, 'en', 'en-US']) {
+          expect(await display('262797004', lang, significantOnly)).toBe('Subcapsular liver hematoma');
+          expect(await display('35566002', lang, significantOnly)).toBe('Hematoma');
+          expect(await display('64572001', lang, significantOnly)).toBe('Disease');
+        }
+      });
+
+      test(op + ' designations: en-GB gets the GB preferred term', async () => {
+        expect(await display('262797004', 'en-GB', significantOnly)).toBe('Subcapsular liver haematoma');
+        expect(await display('35566002', 'en-GB', significantOnly)).toBe('Haematoma');
+        expect(await display('64572001', 'en-GB', significantOnly)).toBe('Disease');
+      });
+
+      test(op + ' designations: a GB English edition gives the GB term for en and en-GB, the US term for en-US', async () => {
+        await asUkEdition(async () => {
+          for (const lang of [null, 'en', 'en-GB']) {
+            expect(await display('262797004', lang, significantOnly)).toBe('Subcapsular liver haematoma');
+            expect(await display('35566002', lang, significantOnly)).toBe('Haematoma');
+          }
+          expect(await display('262797004', 'en-US', significantOnly)).toBe('Subcapsular liver hematoma');
+          expect(await display('35566002', 'en-US', significantOnly)).toBe('Hematoma');
+          expect(await display('64572001', 'en-US', significantOnly)).toBe('Disease');
+        });
+      });
+
+      test(op + ' designations: other languages are reported as before', async () => {
+        expect(await display('262797004', 'nl', significantOnly)).toBe('subcapsulair leverhematoom');
+        const list = tagged(await designationsFor('262797004', significantOnly));
+        expect(list).toContain('nl: subcapsulair leverhematoom');
+        expect(list.filter(d => /^nl-/.test(d))).toEqual([]);
+      });
+    }
+
+    test('$expand designations: the display, one FSN and one synonym per language, and the other dialect where it differs', async () => {
+      expect(tagged(await designationsFor('262797004', true))).toEqual([
+        'en-US: Subcapsular liver hematoma',
+        'en: Subcapsular liver hematoma (disorder)',
+        'en: Subcapsular liver hematoma',
+        'nl: subcapsulair leverhematoom',
+        'en-GB: Subcapsular liver haematoma'
+      ]);
+      // one preferred term for both dialects: nothing added
+      expect(tagged(await designationsFor('64572001', true))).toEqual([
+        'en-US: Disease',
+        'en: Disease (disorder)',
+        'en: Disease'
+      ]);
+      await asUkEdition(async () => {
+        expect(tagged(await designationsFor('262797004', true))).toEqual([
+          'en-GB: Subcapsular liver haematoma',
+          'en: Subcapsular liver hematoma (disorder)',
+          'en: Subcapsular liver haematoma',
+          'nl: subcapsulair leverhematoom',
+          'en-US: Subcapsular liver hematoma'
+        ]);
+      });
+    });
+
+    test('getDisplayNameEx reports the dialect of the reference set the display comes from', async () => {
+      const sct = provider.sct;
+      const r = sct.concepts.findConcept(262797004n);
+      expect(sct.getDisplayNameEx(r.index)).toEqual({ term: 'Subcapsular liver hematoma', lang: 'en', dialect: 'en-US' });
+      await asUkEdition(async () => {
+        expect(sct.getDisplayNameEx(r.index)).toEqual({ term: 'Subcapsular liver haematoma', lang: 'en', dialect: 'en-GB' });
+      });
+    });
   });
 });
 
@@ -1623,9 +1764,92 @@ describe('SNOMED CT map reference sets', () => {
     expect(await located('concept', 'in', EXTENDED, '262798009')).toBe(true);
   });
 
+  test('a reference set\'s refs, read in place, are those of its member records', () => {
+    const sct = provider.sct;
+    for (const id of [SIMPLE, EXTENDED]) {
+      const index = sct.getConceptRefSet(sct.concepts.findConcept(id).index, false);
+      expect(Array.from(sct.refSetMembers.getMemberRefs(index))).toEqual(sct.refSetMembers.getMembers(index).map(m => m.ref));
+    }
+  });
+
+  // tx.fhir.org, 2026-11: $expand of ?fhir_vs=refset/... with count=3 made every member of a big
+  // reference set, every time
+  test('what a big reference set comes to is kept for the next filter', async () => {
+    const SnomedServices = provider.sct.constructor;
+    const min = SnomedServices.REF_SET_IN_CACHE_MIN;
+    const max = SnomedServices.REF_SET_IN_CACHE_MEMBERS;
+    try {
+      SnomedServices.REF_SET_IN_CACHE_MIN = 1;
+      const first = provider.sct.filterIn(SIMPLE).members;
+      expect(provider.sct.filterIn(SIMPLE).members).toBe(first);
+      expect(await codes('concept', 'in', SIMPLE)).toEqual(['16763008', '262796008']);
+      // room for one: the least recently used goes
+      SnomedServices.REF_SET_IN_CACHE_MEMBERS = first.length;
+      const other = provider.sct.filterIn(EXTENDED).members;
+      expect(provider.sct.filterIn(EXTENDED).members).toBe(other);
+      expect(provider.sct.filterIn(SIMPLE).members).not.toBe(first);
+      expect(await codes('concept', 'in', EXTENDED)).toEqual(['262797004', '262798009']);
+    } finally {
+      SnomedServices.REF_SET_IN_CACHE_MIN = min;
+      SnomedServices.REF_SET_IN_CACHE_MEMBERS = max;
+    }
+  });
+
   test('member filters can select on the map fields', async () => {
     expect(await codes('constraint', '=', `^ ${EXTENDED} {{ M mapTarget = "Y92.9" }}`)).toEqual(['262797004']);
     expect(await codes('constraint', '=', `^ ${SIMPLE} {{ M mapTarget = "K76.89" }}`)).toEqual(['16763008']);
+  });
+
+  // tx.fhir.org, 2026-11: ECL on the ICD-10 map (447562003) asking for thousands of map targets
+  // at once, or for hundreds of (^ map {{ M mapTarget = "x" }}) AND concept, ORed, held the
+  // server for up to 70s: each member was compared with each value, and each clause looked at
+  // every member. Now a list is looked up, and = on a field picks its members from an index
+  test('= and != on a list of values', async () => {
+    expect(await codes('constraint', '=', `^ ${EXTENDED} {{ M mapTarget = ("S36.115" "S36.116" "Q99") }}`)).toEqual(['262797004', '262798009']);
+    expect(await codes('constraint', '=', `^ ${EXTENDED} {{ M mapTarget = ("Q98" "Q99") }}`)).toEqual([]);
+    // a member that isn't one of them: 262797004's rows are both named
+    expect(await codes('constraint', '=', `^ ${EXTENDED} {{ M mapTarget != ("S36.115" "Y92.9") }}`)).toEqual(['262798009']);
+    expect(await codes('constraint', '=', `^ ${EXTENDED} {{ M mapTarget != "Y92.9" }}`)).toEqual(['262797004', '262798009']);
+  });
+
+  test('= on a field with other filters: each row is checked against all of them', async () => {
+    expect(await codes('constraint', '=', `^ ${EXTENDED} {{ M mapTarget = "Y92.9", mapGroup = #2 }}`)).toEqual(['262797004']);
+    expect(await codes('constraint', '=', `^ ${EXTENDED} {{ M mapTarget = "Y92.9", mapGroup = #1 }}`)).toEqual([]);
+    expect(await codes('constraint', '=', `^ ${EXTENDED} {{ M mapGroup = #2 }}`)).toEqual(['262797004']);
+    expect(await codes('constraint', '=', `^ ${EXTENDED} {{ M mapGroup = #1, mapPriority = #1 }}`)).toEqual(['262797004', '262798009']);
+    expect(await codes('constraint', '=',
+      `((^ ${EXTENDED} {{ M mapTarget = "S36.115", mapGroup = #1, mapPriority = #1 }}) AND 262797004) OR ` +
+      `((^ ${EXTENDED} {{ M mapTarget = "S36.116", mapGroup = #1, mapPriority = #1 }}) AND 262798009) OR ` +
+      `((^ ${EXTENDED} {{ M mapTarget = "S36.116", mapGroup = #1, mapPriority = #1 }}) AND 262797004)`)).toEqual(['262797004', '262798009']);
+  });
+
+  test('a filter of the wrong type for its field still says so', async () => {
+    await expect(codes('constraint', '=', `^ ${EXTENDED} {{ M mapGroup = "1" }}`)).rejects.toThrow('not a string field');
+    await expect(codes('constraint', '=', `^ ${EXTENDED} {{ M mapTarget = #1 }}`)).rejects.toThrow('not a numeric field');
+  });
+
+  test('the index of a field is made once', () => {
+    const sct = provider.sct;
+    const refSet = sct._findRefSetRecord(sct.concepts.findConcept(EXTENDED).index);
+    const index = sct._eclMemberIndex(refSet.membersByRef, refSet, 'mapTarget');
+    expect(sct._eclMemberIndex(refSet.membersByRef, refSet, 'MAPTARGET')).toBe(index);
+    expect([...index.byValue.keys()].sort()).toEqual(['S36.115', 'S36.116', 'Y92.9']);
+    // positions in the reference set, not member records
+    expect(index.byValue.get('Y92.9')).toBeInstanceOf(Uint32Array);
+    expect([...index.byValue.get('Y92.9')].map(p => sct.concepts.getConceptId(sct.refSetMembers.getMember(refSet.membersByRef, p).ref).toString())).toEqual(['262797004']);
+  });
+
+  test('a member read by its position is the record getMembers makes for it', () => {
+    const sct = provider.sct;
+    for (const id of [SIMPLE, EXTENDED]) {
+      const ref = sct._findRefSetRecord(sct.concepts.findConcept(id).index).membersByRef;
+      const all = sct.refSetMembers.getMembers(ref);
+      expect(all.map((m, i) => sct.refSetMembers.getMember(ref, i))).toEqual(all);
+      expect(sct.refSetMembers.getMember(ref, all.length)).toBeNull();
+      const { kinds, values } = sct.refSetMembers.getMemberKindsAndValues(ref);
+      expect([...kinds]).toEqual(all.map(m => m.kind));
+      expect([...values]).toEqual(all.map(m => m.values));
+    }
   });
 });
 
@@ -1675,6 +1899,23 @@ describe('SNOMED CT implicit value set urls', () => {
     expect(factory.implicitValueSetForm('http://snomed.info/sct/731000124108?fhir_vs')).toBeNull();
     expect(factory.implicitValueSetForm('http://snomed.info/sct/31000003106/version/20240101?fhir_vs')).toBeNull();
     expect(factory.implicitValueSetForm('http://snomed.info/sct?fhir_vsx')).toBeNull();
+  });
+
+  test('?fhir_vs=refset lists every reference set of the edition', async () => {
+    const vs = await factory.buildKnownValueSet('http://snomed.info/sct?fhir_vs=refset', null);
+    expect(vs.name).toBe('SNOMEDCTReferenceSetList');
+    const codes = vs.compose.include[0].concept.map(c => c.code);
+    const sct = provider.sct;
+    const expected = [];
+    for (let i = 0; i < sct.refSetIndex.count(); i++) {
+      expected.push(String(sct.concepts.getConceptId(sct.refSetIndex.getReferenceSet(i).definition)));
+    }
+    expect(expected.length).toBeGreaterThan(0);
+    expect(codes).toEqual(expected);
+    // each code is a concept id, and refset/<that code> is a value set of its own
+    expect(codes).toContain('723264001');
+    expect(codes.every(c => typeof c === 'string' && /^[0-9]+$/.test(c))).toBe(true);
+    expect(() => JSON.stringify(vs)).not.toThrow(); // the value set is sent as JSON
   });
 
   test('ecl/ takes a URL-encoded expression, or one already decoded', async () => {

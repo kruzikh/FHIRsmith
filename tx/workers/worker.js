@@ -1,10 +1,10 @@
 const { TerminologyError} = require('../library/errors');
 const { CodeSystem } = require('../library/codesystem');
 const ValueSet = require('../library/valueset');
-const {VersionUtilities} = require("../../library/version-utilities");
-const {getValuePrimitive} = require("../../library/utilities");
-const {Issue} = require("../library/operation-outcome");
-const {Languages} = require("../../library/languages");
+const {VersionUtilities} = require("../../library/fhir/version-utilities");
+const {getValuePrimitive} = require("../../library/utils/utilities");
+const {Issue, OperationOutcome, outcomeFromError} = require("../library/operation-outcome");
+const {Languages} = require("../../library/i18n/languages");
 const {ConceptMap} = require("../library/conceptmap");
 const {Renderer} = require("../library/renderer");
 const {editionName} = require("../sct/editions");
@@ -14,6 +14,9 @@ const {editionName} = require("../sct/editions");
 // Defined here (the base worker) so both the worker and cache-control share one
 // source of truth without a circular require. Express lower-cases header names.
 const CACHE_ID_HEADER = 'x-cache-id';
+const auth = require('../../library/security/auth');
+// the cache limit issues, to which a client not logged in is told it could have a bigger cache
+const LIMIT_ISSUES = new Set(['CACHE_ID_DISCARDED_TOO_BIG', 'CACHE_REQUEST_TOO_BIG', 'CACHE_START_TOO_BIG']);
 
 /**
  * Custom error for terminology setup issues
@@ -42,6 +45,11 @@ class TerminologyWorker {
   // the base one, so their behaviour is unchanged.
   requiredSupplements = new Set();
   usedSupplements = new Set();
+
+  // modules.tx.conceptMapValueSetMatching: whether a ConceptMap element (or, in reverse, target)
+  // that names a value set rather than a code is matched by checking the code against the value
+  // set. Set from the configuration on the workers that use ConceptMaps ($translate, $validate-code)
+  conceptMapValueSetMatching = false;
 
   /**
    * @param {OperationContext} opContext - Operation context
@@ -170,6 +178,7 @@ class TerminologyWorker {
     if (!url) {
       return null;
     }
+    this.noteSupplementsWithCodeSystemUrl(url);
 
     if (!noVParams) {
       version = this.determineVersionBase(url, version, params);
@@ -258,11 +267,12 @@ class TerminologyWorker {
   async listVersions(url) {
     const versions = new Set();
 
-    // Check additional resources
+    // Check additional resources (a supplement can have the url of the code system it supplements,
+    // but its version is not a version of that code system)
     if (this.additionalResources) {
       for (const resource of this.additionalResources) {
         this.deadCheck('listVersions-additional');
-        if (resource.url === url && resource.version) {
+        if (resource.resourceType === 'CodeSystem' && resource.content !== 'supplement' && resource.url === url && resource.version) {
           versions.add(resource.version);
         }
       }
@@ -665,6 +675,7 @@ class TerminologyWorker {
     }
 
     this.applyCacheIdHeader(req, params);
+    this.addHttpParams(req, params);
     return params;
   }
 
@@ -707,12 +718,25 @@ class TerminologyWorker {
   }
 
 
+  /**
+   * Carry the Accept-Language and Content-Language headers into the parameters, as
+   * __Accept-Language and __Content-Language, which is how TxParameters sees them. Every
+   * operation that reads its parameters from the request needs this (buildParameters does it):
+   * one that doesn't ignores the header (#455). Safe to call twice.
+   * @param {express.Request} req
+   * @param {Object} params - Parameters resource (mutated in place)
+   */
   addHttpParams(req, params) {
-    if (req.headers && req.headers['accept-language']) {
-      params.parameter.push({name: '__Accept-Language', valueCode: req.headers['accept-language']});
+    if (!req.headers || !params) {
+      return;
     }
-    if (req.headers && req.headers['content-language']) {
-      params.parameter.push({name: '__Content-Language', valueCode: req.headers['content-language']});
+    if (!Array.isArray(params.parameter)) {
+      params.parameter = [];
+    }
+    for (const [header, name] of [['accept-language', '__Accept-Language'], ['content-language', '__Content-Language']]) {
+      if (req.headers[header] && !params.parameter.some(p => p.name === name)) {
+        params.parameter.push({name, valueCode: req.headers[header]});
+      }
     }
   }
 
@@ -728,10 +752,13 @@ class TerminologyWorker {
    * it ("value set ... could not be found"). A primary resource is only usable by
    * reference if it has a url to key on, so url-less ones are skipped.
    *
+   * The resources are built letting other requests run (wrapRawResourceAsync): a client can
+   * send a code system of 100,000 concepts or more.
+   *
    * @param {Object} params - Parameters resource
-   * @returns {{txResources: Array, primaryResources: Array}} wrapped resources
+   * @returns {Promise<{txResources: Array, primaryResources: Array}>} wrapped resources
    */
-  collectSuppliedResources(params) {
+  async collectSuppliedResources(params) {
     const txResources = [];
     const primaryResources = [];
     if (!params || !params.parameter) {
@@ -740,12 +767,12 @@ class TerminologyWorker {
     for (const param of params.parameter) {
       this.deadCheck('collectSuppliedResources');
       if (param.name === 'tx-resource' && param.resource) {
-        const res = this.wrapRawResource(param.resource);
+        const res = await this.wrapRawResourceAsync(param.resource);
         if (res) {
           txResources.push(res);
         }
       } else if ((param.name === 'valueSet' || param.name === 'codeSystem') && param.resource && param.resource.url) {
-        const res = this.wrapRawResource(param.resource);
+        const res = await this.wrapRawResourceAsync(param.resource);
         if (res) {
           primaryResources.push(res);
         }
@@ -758,13 +785,13 @@ class TerminologyWorker {
    * Set up additional resources from tx-resource parameters and cache
    * @param {Object} params - Parameters resource
    */
-  setupAdditionalResources(params) {
+  async setupAdditionalResources(params) {
     if (!params || !params.parameter) return;
 
     // Collect the resources supplied inline on this request (tx-resource plus the
     // primary valueSet/codeSystem). See collectSuppliedResources for why the
     // primary resource is included.
-    const { txResources, primaryResources } = this.collectSuppliedResources(params);
+    const { txResources, primaryResources } = await this.collectSuppliedResources(params);
 
     // Check for cache-id. An explicit cache-id *parameter* wins; otherwise fall
     // back to the cache-id the middleware lifted off the X-Cache-Id header onto
@@ -817,6 +844,7 @@ class TerminologyWorker {
       // fixed at what it was created with: resources supplied now are still used
       // for this request (via additionalResources below) but are NOT added to the
       // shared cache, so a sealed cache never grows.
+      this.refuseResent(cacheId, txResources, primaryResources);
       if (!this.opContext.resourceCache.isSealed(cacheId)) {
         const toCache = txResources.concat(primaryResources);
         if (toCache.length > 0) {
@@ -837,6 +865,41 @@ class TerminologyWorker {
   }
 
   /**
+   * A client with a cache that sends a tx-resource the cache already holds (the same type, url
+   * and version), when the one held has more than cacheResendMaxConcepts concepts, is refused
+   * (422 too-costly, CACHE_RESOURCE_RESENT), and the cache is kept as it is: a client that keeps
+   * track of what it has sent (fhir-core does) never sends a resource twice, and one that doesn't
+   * sent the same 12-40 MB again and again (tx.fhir.org, 2026-11). With cacheResendPrimary, the
+   * operation's own valueSet or codeSystem is checked too (the cache keeps those as well):
+   * fhir-core before 7.0.9 sends the value set of an $expand every time, so that is off by default
+   * @param {string} cacheId
+   * @param {Object[]} txResources - this request's tx-resources
+   * @param {Object[]} [primaryResources] - its valueSet or codeSystem, if it sends one
+   */
+  refuseResent(cacheId, txResources, primaryResources = []) {
+    const cache = this.opContext.resourceCache;
+    const max = cache.maxResendConcepts;
+    if (!(max < Infinity)) {
+      return;
+    }
+    const checked = cache.resendCheckPrimary ? txResources.concat(primaryResources) : txResources;
+    for (const resource of checked) {
+      const held = cache.heldConcepts(cacheId, resource);
+      if (held !== null && held > max) {
+        const what = `${resource.resourceType}/${resource.url || resource.id || ''}${resource.version ? '|' + resource.version : ''}`;
+        const params = [what, held, cacheId, max];
+        const err = new Issue('error', 'too-costly', null, 'CACHE_RESOURCE_RESENT',
+          this.i18n.translate('CACHE_RESOURCE_RESENT', this.opContext.langs, params), 'too-costly', 422).handleAsOO(422);
+        err.msgParams = params;
+        if (this.log) {
+          this.log.info(`cache-id '${cacheId}': refused, ${what} (${held} concepts) sent again`);
+        }
+        throw err;
+      }
+    }
+  }
+
+  /**
    * Add resources to the client side cache cacheId. If that would take the cache over
    * cacheMaxConcepts, the cache is dropped and this throws the 404 cache-id-unknown
    * (CACHE_ID_DISCARDED_TOO_BIG), in the request's language: the operation is not performed.
@@ -844,8 +907,10 @@ class TerminologyWorker {
    * @param {Object[]} resources
    */
   addToClientCache(cacheId, resources) {
+    const cache = this.opContext.resourceCache;
     try {
-      this.opContext.resourceCache.add(cacheId, resources);
+      // a client logged in may have a bigger cache (cacheMaxConceptsLoggedIn: see tx.js checkLogin)
+      cache.withConceptLimit(this.opContext.cacheMaxConcepts, () => cache.add(cacheId, resources));
     } catch (e) {
       throw this.translateCacheIssue(e);
     }
@@ -860,8 +925,35 @@ class TerminologyWorker {
   translateCacheIssue(e) {
     if (e && e.msgId && e.msgParams) {
       e.message = this.i18n.translate(e.msgId, this.opContext.langs, e.msgParams);
+      // a client not logged in that could have a bigger cache with a login is told so
+      const bigger = this.opContext.cacheMaxConceptsLoggedIn;
+      const usual = this.opContext.resourceCache ? this.opContext.resourceCache.maxConceptsPerCache : Infinity;
+      if (!this.opContext.loggedIn && bigger > usual && LIMIT_ISSUES.has(e.msgId)) {
+        e.message += '. ' + this.i18n.translate('CACHE_LOGIN_FOR_MORE', this.opContext.langs,
+          [bigger === Infinity ? 'any number of' : bigger.toLocaleString('en-US'), auth.whyLoginUrl(null)]);
+      }
     }
     return e;
+  }
+
+  /**
+   * wrapRawResource, letting other requests run while it's done: a resource a client sends
+   * (tx-resource) can be large - the full ICD-10-CM, 98,505 concepts, 28 MB, held tx.fhir.org's
+   * event loop for 2 seconds (2026-11-20) - and it's checked, indexed and hashed (for the
+   * expansion cache key) here, a step at a time (CodeSystem.createAsync, prepareExpansionKeyHash)
+   * @param {Object} resource - Raw resource object
+   * @returns {Promise<CodeSystem|ValueSet|ConceptMap|null>}
+   */
+  async wrapRawResourceAsync(resource) {
+    const pause = () => this.checkAndYield('tx-resource');
+    if (resource.resourceType === 'CodeSystem') {
+      return CodeSystem.createAsync(resource, this.provider.getFhirVersion(), pause);
+    }
+    const res = this.wrapRawResource(resource);
+    if (res && typeof res.prepareExpansionKeyHash === 'function') {
+      await res.prepareExpansionKeyHash(pause);
+    }
+    return res;
   }
 
   /**
@@ -1085,7 +1177,8 @@ class TerminologyWorker {
           this.foundParameters.push(t.asParam());
           b = true;
         } else if (result !== t.version) {
-          throw new Issue("error", "exception", null, 'SYSTEM_VERSION_MULTIPLE_OVERRIDE', this.FI18n.translate('SYSTEM_VERSION_MULTIPLE_OVERRIDE', params.FHTTPLanguages, [url, result, t.version]), 'version-error');
+          // the same version given twice is fine; two different ones are the client's error
+          throw new Issue("error", "exception", null, 'SYSTEM_VERSION_MULTIPLE_OVERRIDE', this.i18n.translate('SYSTEM_VERSION_MULTIPLE_OVERRIDE', params.FHTTPLanguages, [url, result, t.version]), 'version-error', 400).handleAsOO(400);
         }
       }
     }
@@ -1097,8 +1190,8 @@ class TerminologyWorker {
             result = t.version;
             this.foundParameters.push(t.asParam());
             b = true;
-          } else if (version !== t.version) {
-            throw new Issue("error", "exception", null, 'SYSTEM_VERSION_MULTIPLE_DEFAULT', this.FI18n.translate('SYSTEM_VERSION_MULTIPLE_DEFAULT', params.FHTTPLanguages, [url, result, t.version]), 'version-error');
+          } else if (result !== t.version) {
+            throw new Issue("error", "exception", null, 'SYSTEM_VERSION_MULTIPLE_DEFAULT', this.i18n.translate('SYSTEM_VERSION_MULTIPLE_DEFAULT', params.FHTTPLanguages, [url, result, t.version]), 'version-error', 400).handleAsOO(400);
           }
         }
       }
@@ -1173,6 +1266,77 @@ class TerminologyWorker {
     if (!this.usedSources.find(u => u == s)) {
       this.usedSources.push(s);
     }
+  }
+
+  /**
+   * Issues for the code systems in systems (url or url|version, as x-unknown-system has them)
+   * that weren't found because a server in the ecosystem that should have them couldn't be asked
+   * (see OperationContext.noteEcosystemProblem)
+   *
+   * @param {string[]} systems
+   * @param {string} severity
+   * @returns {Issue[]}
+   */
+  ecosystemIssues(systems, severity) {
+    const problems = this.opContext.ecosystemProblems();
+    if (problems.length === 0 || systems.length === 0) {
+      return [];
+    }
+    const urls = new Set(systems.filter(s => s).map(s => s.split('|')[0]));
+    const result = [];
+    for (const p of problems) {
+      if (urls.has(p.vurl.split('|')[0])) {
+        const m = this.i18n.translate('ECOSYSTEM_SERVER_UNAVAILABLE', this.opContext.HTTPLanguages, [p.vurl, p.why]);
+        result.push(new Issue(severity, 'transient', null, 'ECOSYSTEM_SERVER_UNAVAILABLE', m, 'not-found'));
+      }
+    }
+    return result;
+  }
+
+  /**
+   * A supplement needs a canonical url of its own. One with the url of the code system it
+   * supplements claims, with url|version, to be a version of that code system. Such supplements
+   * are in published packages, so a request that carries one is not failed, but when the
+   * operation looks up that code system it is told so (see sameUrlSupplementIssues). The
+   * supplement is otherwise used as any other (and is not a version of the code system: listVersions)
+   *
+   * @param {string} url - the code system the operation is looking up
+   */
+  noteSupplementsWithCodeSystemUrl(url) {
+    for (const resource of this.additionalResources || []) {
+      // supplementsUrl first: it's read from a cached resource's index, without loading it
+      const supplements = resource.supplementsUrl;
+      if (supplements && resource.resourceType === 'CodeSystem' && resource.url === url && supplements.split('|')[0] === url) {
+        this.opContext.noteSameUrlSupplement(resource.vurl || url);
+      }
+    }
+  }
+
+  /**
+   * The warnings for the supplements noted by noteSupplementsWithCodeSystemUrl
+   * @returns {Issue[]}
+   */
+  sameUrlSupplementIssues() {
+    const result = [];
+    for (const vurl of (this.opContext && this.opContext.sameUrlSupplements) || []) {
+      result.push(new Issue('warning', 'invalid', null, 'CODESYSTEM_CS_SUPP_SAME_URL',
+        this.i18n.translate('CODESYSTEM_CS_SUPP_SAME_URL', this.opContext.HTTPLanguages, [vurl]), 'version-error'));
+    }
+    return result;
+  }
+
+  /**
+   * The OperationOutcome an operation that failed answers with: the error, and the warnings
+   * of sameUrlSupplementIssues (the failure may well be because of the supplement)
+   * @param {Error} error
+   * @returns {Object} OperationOutcome json
+   */
+  errorOutcome(error) {
+    const oo = new OperationOutcome(outcomeFromError(error));
+    for (const iss of this.sameUrlSupplementIssues()) {
+      oo.addIssue(iss);
+    }
+    return oo.jsonObj;
   }
 
   presentVersionList(items) {

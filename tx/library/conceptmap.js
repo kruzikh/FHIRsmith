@@ -1,5 +1,5 @@
 const {CanonicalResource} = require("./canonical-resource");
-const {VersionUtilities} = require("../../library/version-utilities");
+const {VersionUtilities} = require("../../library/fhir/version-utilities");
 const {conceptMapToR5, conceptMapFromR5} = require("../xversion/xv-conceptmap");
 
 /**
@@ -216,6 +216,35 @@ class ConceptMap extends CanonicalResource {
       const targetOk = !targetSystem || this.canonicalMatches(targetSystem, g.target);
       if (all || (sourceOk && targetOk)) {
         result.push(g);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * As listTranslationsReverse, but the targets that name a value set rather than a code
+   * (target.valueSet): whether the coding is one of them is for the caller to decide
+   */
+  listValueSetTargetsReverse(coding, targetScope, sourceSystem) {
+    let result = [];
+    let vurl = VersionUtilities.vurl(coding.system, coding.version);
+
+    let all = this.canonicalMatches(targetScope, this.targetScope);
+    for (const g of this.jsonObj.group || []) {
+      const targetOk = this.canonicalMatches(vurl, g.target);
+      const sourceOk = !sourceSystem || this.canonicalMatches(sourceSystem, g.source);
+      if (all || (sourceOk && targetOk)) {
+        for (const em of g.element || []) {
+          for (const tm of em.target || []) {
+            if (!tm.code && tm.valueSet) {
+              result.push({
+                group: g,
+                match: em,
+                target: tm
+              });
+            }
+          }
+        }
       }
     }
     return result;

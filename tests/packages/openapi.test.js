@@ -20,6 +20,7 @@ const EXCLUDED = {
   'GET /stats': 'operational: server statistics',
   'GET /status': 'operational: module status',
   'POST /crawl': 'administrative',
+  'GET /npm-check': 'moved: the npm registry check is the tester module\'s (/tester?kind=npm)',
   'GET /openapi': 'the description itself',
   'GET /openapi.json': 'the description itself',
   'GET /openapi.yaml': 'the description itself',
@@ -82,10 +83,6 @@ describe('package server OpenAPI description', () => {
 
     test('broken-dependency parameters match the server validation rules', () => {
       expectParametersMatch(spec, 'listBrokenDependencies', 'query', PackagesModule.QUERY_PARAMS.broken);
-    });
-
-    test('npm-check parameters match the server validation rules', () => {
-      expectParametersMatch(spec, 'checkNpmRegistry', 'query', PackagesModule.QUERY_PARAMS.npmCheck);
     });
 
     test('download path parameters match the server validation rules', () => {
@@ -167,7 +164,7 @@ describe('discovery', () => {
 
 describe('page footer version', () => {
   test('[%ver%] is the FHIRsmith version, whatever the caller passes', () => {
-    const htmlServer = require('../../library/html-server');
+    const htmlServer = require('../../library/html/html-server');
     htmlServer.loadTemplate('ver-test', require('path').join(__dirname, '../../packages/packages-template.html'));
     const html = htmlServer.renderPage('ver-test', 'Test', '<p>x</p>', { version: '4.0.1' });
     expect(html).toMatch(new RegExp(`FHIRsmith</a>\\s+${packageJson.version.replace(/\./g, '\\.')}`));

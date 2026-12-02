@@ -121,7 +121,7 @@ class CacheControlWorker extends TerminologyWorker {
     }
 
     const params = new Parameters(this.buildParameters(req));
-    const { txResources, primaryResources } = this.collectSuppliedResources(params.jsonObj);
+    const { txResources, primaryResources } = await this.collectSuppliedResources(params.jsonObj);
     const resources = txResources.concat(primaryResources);
 
     // `sealed` controls whether the cache may grow after creation. When sealed,
@@ -138,7 +138,8 @@ class CacheControlWorker extends TerminologyWorker {
     // "<instanceCode>.<...>" when this server has an instance code, else a bare UUID
     let cacheId;
     try {
-      cacheId = cache.start(resources, sealed);
+      // a client logged in may have a bigger cache (cacheMaxConceptsLoggedIn: see tx.js checkLogin)
+      cacheId = cache.withConceptLimit(this.opContext.cacheMaxConcepts, () => cache.start(resources, sealed));
     } catch (e) {
       throw this.translateCacheIssue(e);
     }

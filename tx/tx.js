@@ -5,34 +5,46 @@
 // with support for multiple endpoints at different FHIR versions.
 //
 
-const { reportedReleaseDate } = require('../library/changelog');
+const { reportedReleaseDate } = require('../library/utils/changelog');
 
 // serialising a response that takes this long is shown in the request's log line
 const SERIALISE_LOG_MS = 10;
 // the most XML kept for large resources, by default (modules.tx.xmlCacheMB)
 const DEFAULT_XML_CACHE_MB = 256;
+// how XML is written and read (modules.tx.xmlConverter): the model-driven converter
+// (library/fhir/fhir-xml.js: 'model', the default), the classes in tx/xml ('legacy'), or the classes, with the converter's
+// result compared and the differences logged ('compare')
+const XML_CONVERTERS = ['legacy', 'model', 'compare'];
+// the core package each FHIR version's XML model comes from (R4B is served as R4)
+const XML_CORE_PACKAGES = { '3.0': 'hl7.fhir.r3.core#3.0.2', '4.0': 'hl7.fhir.r4.core#4.0.1', '4.3': 'hl7.fhir.r4.core#4.0.1', '5.0': 'hl7.fhir.r5.core#5.0.0' };
 // when this server process started (the release date of a snapshot build)
 const SERVER_STARTED = new Date(Date.now() - process.uptime() * 1000);
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
-const Logger = require('../library/logger');
+const Logger = require('../library/server/logger');
+const { addPreBodyCheck } = require('../library/server/pre-body');
+const { requestMessage } = require('../library/i18n/i18nsupport');
 const { Library } = require('./library');
 const { OperationContext, ResourceCache, ExpansionCache, ExpansionCacheBudget, debugLog} = require('./operation-context');
-const { LanguageDefinitions } = require('../library/languages');
-const { I18nSupport } = require('../library/i18nsupport');
+const { LanguageDefinitions } = require('../library/i18n/languages');
+const { I18nSupport } = require('../library/i18n/i18nsupport');
+const { duplicatesOutcomeAsync } = require('../library/fhir/json-duplicates');
 const { CodeSystemXML } = require('./xml/codesystem-xml');
 const { FhirXmlBase } = require('./xml/xml-base');
 const { XmlFragmentCache } = require('./xml/xml-fragment-cache');
-const { resourceToJson } = require('./json-serialise');
+const { resourceToJsonParts } = require('./json-serialise');
 const { SupplementTextIndex } = require('./library/supplement-text-index');
-const memoryGuard = require('../library/memory-guard');
-const { prepareTextIndexes, registerCaches, buildCachesPage } = require('./tx-caches');
-const { tokenMatches, tokenConfigured } = require('../library/request-token');
-const { trimNativeMemory } = require('../library/native-memory');
-const { connectCaches } = require('../library/cluster-caches');
+const memoryGuard = require('../library/monitor/memory-guard');
+const { prepareTextIndexes, registerCaches, buildCachesPage, buildCacheListPage } = require('./tx-caches');
+const escapeHtml = require('escape-html');
+const auth = require('../library/security/auth');
+const { identifyClient, isOldTool } = require('../library/security/client-identity');
+const rateLimit = require('express-rate-limit');
+const { trimNativeMemory } = require('../library/monitor/native-memory');
+const { connectCaches } = require('../library/cluster/cluster-caches');
 const { LibraryFilterMemos, libraryFilterMemos } = require('./library/filter-memo');
-const { storedResourceETag } = require('../library/etags');
+const { storedResourceETag } = require('../library/fhir/etags');
 const txHtml = require('./tx-html');
 const { Liquid } = require('liquidjs');
 const packageJson = require("../package.json");
@@ -49,6 +61,7 @@ const { MetadataHandler } = require('./workers/metadata');
 const { BatchValidateWorker } = require('./workers/batch-validate');
 const { CacheControlWorker } = require('./workers/cache-control');
 const {CapabilityStatementXML} = require("./xml/capabilitystatement-xml");
+const fhirXml = require('../library/fhir/fhir-xml');
 const {TerminologyCapabilitiesXML} = require("./xml/terminologycapabilities-xml");
 const {ParametersXML} = require("./xml/parameters-xml");
 const {OperationOutcomeXML} = require("./xml/operationoutcome-xml");
@@ -111,6 +124,159 @@ class TXModule {
     return `tx-${this.requestIdCounter}`;
   }
 
+  /**
+   * Who is asking, and whether they may (library/security/auth). Someone logged in (a session, or an API
+   * token: any account) gets the bigger client side cache (cacheMaxConceptsLoggedIn). With
+   * auth.loginForExpensive on, someone not logged in can't have (401, auth.refuseAnonymous):
+   *  - an answer in XML, or send XML (JSON needs no login): the most expensive to parse and make
+   *  - in the web pages: search results past the first page, Show all (?_showAll=true), or an
+   *    expansion past auth.anonymousMaxRows rows (an $expand that names no count is shown that
+   *    many: opContext.anonymousMaxRows)
+   * The web pages draw the links that would go past these as "log in" links (req.txLoginFor).
+   * Who is asking is looked up only when the request brings a login or a token
+   * @returns {Promise<boolean>} whether to go on; false = answered
+   */
+  async checkLogin(req, res) {
+    const opContext = req.txOpContext;
+    const loggedIn = await auth.loggedIn(req);
+    if (opContext) {
+      opContext.loggedIn = loggedIn;
+      // (none: the cache's own limit, cacheMaxConcepts)
+      opContext.cacheMaxConcepts = loggedIn ? this.limits.cacheMaxConceptsLoggedIn : undefined;
+      // what a client could have with a login, when that is more (and there are logins), for the
+      // message that tells a client not logged in whose cache is too big
+      opContext.cacheMaxConceptsLoggedIn = auth.initialized && this.limits.cacheMaxConceptsLoggedIn > this.limits.cacheMaxConcepts
+        ? this.limits.cacheMaxConceptsLoggedIn : undefined;
+    }
+    if (loggedIn) {
+      return true;
+    }
+    const html = txHtml.acceptsHtml(req);
+    // who the client is (auth.loginForOldTools, auth.loginForOtherClients), for the API: the web
+    // pages are for people, and their own requests ask for HTML
+    const kind = html || TXModule.isRegistryCrawl(req) ? null
+      : TXModule.clientLoginNeeded(req.get('User-Agent'), auth.loginForOldTools(), auth.loginForOtherClients());
+    if (kind) {
+      const xml = this.acceptsXml(req) || TXModule.sendsXml(req);
+      const agent = String(req.get('User-Agent') || '').substring(0, 100);
+      this.log.info(`[${opContext ? opContext.id : '-'}] ${req.method} ${xml ? 'xml' : 'json'} 401 0ms 0: ${req.originalUrl} (needs a login: ${kind}, "${agent}"))`);
+      auth.refuseAnonymous(req, res, kind, {
+        as: xml ? 'fhir-xml' : 'fhir-json',
+        hint: kind === 'old-tool' ? `This client says it is "${agent}"` : ''
+      });
+      return false;
+    }
+    if (!auth.loginForExpensive()) {
+      return true;
+    }
+    req.txLoginFor = true;
+    if (!html && (this.acceptsXml(req) || TXModule.sendsXml(req))) {
+      this.log.info(`[${opContext ? opContext.id : '-'}] ${req.method} xml 401 0ms 0: ${req.originalUrl} (needs a login))`);
+      auth.refuseAnonymous(req, res, 'xml', { as: 'fhir-xml', hint: 'The same request in JSON needs no login' });
+      return false;
+    }
+    if (html && req.method === 'GET') {
+      const refused = TXModule.webLoginNeeded(req, opContext, auth.anonymousMaxRows());
+      if (refused) {
+        this.log.info(`[${opContext ? opContext.id : '-'}] GET html 401 0ms 0: ${req.originalUrl} (needs a login))`);
+        auth.refuseAnonymous(req, res, refused.kind, { back: refused.back });
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * For an API request from someone not logged in: does the client need a login for who it is?
+   * 'old-tool' (an old version of the FHIR validator or IG Publisher, by auth.loginForOldTools),
+   * 'other-client' (any other software, with auth.loginForOtherClients), or null
+   * @param {string|undefined} userAgent
+   * @param {false|true|string} oldTools - auth.loginForOldTools()
+   * @param {boolean} otherClients - auth.loginForOtherClients()
+   */
+  static clientLoginNeeded(userAgent, oldTools, otherClients) {
+    if (!oldTools && !otherClients) {
+      return null;
+    }
+    const client = identifyClient(userAgent);
+    if (client.fhirTool) {
+      return isOldTool(client, oldTools) ? 'old-tool' : null;
+    }
+    return otherClients ? 'other-client' : null;
+  }
+
+  /**
+   * Is this one of the requests the tx registry's crawler makes (registry/crawler.js), which no
+   * login setting blocks? The crawler can't be told by its User-Agent (each registry sets its own:
+   * ecosystem.hl7.org/1.0, fhirsmith/1.0, ...), so by what it asks: GET /metadata (and
+   * ?mode=terminology), and the value set list, GET /ValueSet?_elements=url,version (with
+   * _count, and the _offset of its next links). Cheap, and what the ecosystem runs on
+   */
+  static isRegistryCrawl(req) {
+    if (req.method !== 'GET') {
+      return false;
+    }
+    if (req.path === '/metadata' || req.path === '/metadata/') {
+      return true;
+    }
+    if (req.path !== '/ValueSet' && req.path !== '/ValueSet/') {
+      return false;
+    }
+    const q = req.query || {};
+    const elements = typeof q._elements === 'string' ? q._elements.split(',').map(e => e.trim()).sort().join(',') : null;
+    return elements === 'url,version' && Object.keys(q).every(k => ['_elements', '_count', '_offset', '_format'].includes(k));
+  }
+
+  /** Does the request send XML (its Content-Type)? */
+  static sendsXml(req) {
+    const type = (req.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+    return type === 'application/xml' || type === 'application/fhir+xml' || type === 'application/xml+fhir' || type === 'text/xml';
+  }
+
+  /**
+   * For a web page someone not logged in asks for: what it is that needs a login, and the page
+   * to go back to - {kind, back} - or null if it doesn't. An $expand that names no count is
+   * given one: opContext.anonymousMaxRows
+   * @param {import('express').Request} req
+   * @param {OperationContext|null} opContext
+   * @param {number} maxRows - auth.anonymousMaxRows
+   */
+  static webLoginNeeded(req, opContext, maxRows) {
+    const q = req.query || {};
+    const int = v => {
+      const n = parseInt(Array.isArray(v) ? v[0] : v, 10);
+      return Number.isFinite(n) ? n : null;
+    };
+    const without = (...names) => {
+      const url = new URL(req.originalUrl, 'http://localhost');
+      for (const name of names) {
+        url.searchParams.delete(name);
+      }
+      return url.pathname + url.search;
+    };
+    if (q._showAll === 'true') {
+      return { kind: 'show-all', back: without('_showAll') };
+    }
+    // a search (GET /{type}): its first page only, of the size the pages use
+    if (/^\/[A-Z][A-Za-z]+\/?$/.test(req.path)) {
+      if ((int(q._offset) || 0) > 0 || (int(q._count) || 0) > SearchWorker.HTML_PAGE_SIZE) {
+        return { kind: 'search-page', back: without('_offset', '_count') };
+      }
+      return null;
+    }
+    if (/\/\$expand$/.test(req.path)) {
+      const offset = Math.max(0, int(q.offset) || 0);
+      const count = int(q.count);
+      if (offset >= maxRows || (count !== null && count > 0 && offset + count > maxRows)) {
+        return { kind: 'expansion-rows', back: without('offset', 'count') };
+      }
+      if (opContext) {
+        opContext.anonymousMaxRows = maxRows - offset;
+      }
+    }
+    return null;
+  }
+
   acceptsXml(req) {
     let _fmt = req.query._format || req.query.format || req.body?._format;
     if (_fmt && typeof _fmt !== 'string') {
@@ -156,6 +322,67 @@ class TXModule {
   }
 
   /**
+   * uncachedMaxBodyMB in bytes: the biggest body a request without a client side cache (no
+   * X-Cache-Id header) may send to a tx endpoint. Default 10 MB; 0 = no limit (Infinity)
+   * @param {Object} config - Module configuration
+   * @returns {number}
+   */
+  static uncachedMaxBodyBytes(config) {
+    let mb = Number(config.uncachedMaxBodyMB ?? TXModule.DEFAULT_UNCACHED_MAX_BODY_MB);
+    if (!Number.isFinite(mb) || mb < 0) {
+      mb = TXModule.DEFAULT_UNCACHED_MAX_BODY_MB; // not a usable number: the default, not no limit
+    }
+    return mb === 0 ? Infinity : Math.round(mb * 1024 * 1024);
+  }
+
+  static DEFAULT_UNCACHED_MAX_BODY_MB = 10;
+
+  /**
+   * Is this a request (to one of this module's endpoints) that sends a body of length bytes with
+   * no client side cache, bigger than uncachedMaxBodyMB? Then it is answered, 413 too-costly,
+   * and this says so (true). A client with a cache sends each resource once; one without sends
+   * them all again with every request (tx.fhir.org, 2026-11: the same 12 MB value set every two
+   * seconds). $cache-control, which starts a cache, may send what it likes
+   * @param {import('express').Request} req
+   * @param {import('express').Response} res
+   * @param {number} length - the body's length in bytes (NaN: not known)
+   * @returns {boolean} whether it was refused
+   */
+  refuseUncachedBody(req, res, length) {
+    const max = this.uncachedMaxBody;
+    if (!(length > max) || (req.method !== 'POST' && req.method !== 'PUT') || req.get('X-Cache-Id')) {
+      return false;
+    }
+    // (in the endpoint's router, req.path is below the endpoint: baseUrl is the endpoint)
+    const fullPath = (req.baseUrl || '') + req.path;
+    const endpoint = (this.endpoints || []).find(e => fullPath.startsWith(e.path + '/'));
+    if (!endpoint || /\/\$cache-control$/.test(fullPath)) {
+      return false;
+    }
+    const mb = (n) => (n / (1024 * 1024)).toFixed(1).replace(/\.0$/, '');
+    const params = [mb(length), mb(max)];
+    const message = requestMessage(req.get('Accept-Language'), 'UPLOAD_NEEDS_CACHE', params);
+    const oo = buildOperationOutcome('error', 'too-costly', message);
+    oo.issue[0].extension = [{ url: 'http://hl7.org/fhir/StructureDefinition/operationoutcome-message-id', valueString: 'UPLOAD_NEEDS_CACHE' }];
+    this.log.info(`${req.method} ${req.originalUrl}: 413, ${params[0]} MB with no cache-id ("${String(req.get('User-Agent') || '').substring(0, 100)}")`);
+    // The body is read and thrown away (not parsed), and the answer goes once it has all come.
+    // Answering first and closing the connection with body still coming in resets it, and the
+    // client - or the cluster launcher, still sending the body on - loses the answer: behind the
+    // launcher that was a 502 "did not answer (EPIPE)" instead of this 413, most of the time
+    // (#461). body-parser does the same for a body over server.maxBodyMB; nginx caps how much
+    // can come
+    const answer = () => res.status(413).type('application/fhir+json').send(JSON.stringify(oo));
+    if (req.complete) {
+      answer();
+    } else {
+      req.on('end', answer);
+      req.on('error', () => {}); // a client that goes away mid-body: nothing to answer
+      req.resume();
+    }
+    return true;
+  }
+
+  /**
    * The memory limits in effect (see "Configuration Options" in tx/README.md): each from the tx setting
    * of the same name, or its default when left out (or null); 0 = no limit (Infinity).
    * @param {Object} config - Module configuration
@@ -170,9 +397,13 @@ class TXModule {
       }
       return n === 0 ? Infinity : n;
     };
+    const cacheMaxConcepts = limit('cacheMaxConcepts', ResourceCache.MAX_CONCEPTS_PER_CACHE);
     return {
-      cacheMaxConcepts: limit('cacheMaxConcepts', ResourceCache.MAX_CONCEPTS_PER_CACHE),
+      cacheMaxConcepts,
+      // a client logged in (an API token) may have a bigger cache; never a smaller one
+      cacheMaxConceptsLoggedIn: Math.max(cacheMaxConcepts, limit('cacheMaxConceptsLoggedIn', cacheMaxConcepts === Infinity ? 0 : cacheMaxConcepts)),
       cacheMaxTotalConcepts: limit('cacheMaxTotalConcepts', ResourceCache.MAX_TOTAL_CONCEPTS),
+      cacheResendMaxConcepts: limit('cacheResendMaxConcepts', ResourceCache.MAX_RESEND_CONCEPTS),
       usageTrackerMaxCodes: limit('usageTrackerMaxCodes', ConceptUsageTracker.MAX_CODES),
       usageTrackerMaxCodeLength: limit('usageTrackerMaxCodeLength', ConceptUsageTracker.MAX_CODE_LENGTH),
       languageTagCacheSize: limit('languageTagCacheSize', LanguageDefinitions.MAX_PARSED),
@@ -232,11 +463,21 @@ class TXModule {
     });
     this.limits = TXModule.resourceLimits(config);
     this.expansionLimitValues = TXModule.expansionLimits(config);
+    // the biggest body a request without a client side cache may send (uncachedMaxBodyMB), refused
+    // by its Content-Length before it is read (a body sent without one is checked once it is)
+    this.uncachedMaxBody = TXModule.uncachedMaxBodyBytes(config);
+    if (this.uncachedMaxBody < Infinity) {
+      addPreBodyCheck((req, res) => this.refuseUncachedBody(req, res, Number(req.get('Content-Length'))));
+    }
+    this.log.info(`A request with no client side cache may send a body of at most ${this.uncachedMaxBody === Infinity ? 'any size' : (this.uncachedMaxBody / (1024 * 1024)) + ' MB'} (uncachedMaxBodyMB)`);
     this.usageTracker = new ConceptUsageTracker(this.limits.usageTrackerMaxCodes, this.limits.usageTrackerMaxCodeLength);
     // what providers remember on the filters of the packages' value sets (library/filter-memo.js)
     libraryFilterMemos.maxConcepts = this.limits.filterMemoMaxConcepts;
 
     this.log.info('Initializing TX module');
+    if (config.adminPassword) {
+      this.log.warn('modules.tx.adminPassword is no longer used: the server\'s administrators (logged in) empty the caches');
+    }
     this.log.info(`Limits: operationTimeLimit=${config.operationTimeLimit ?? 20}s, cacheTimeout=${config.cacheTimeout || 30}min, ` +
       Object.entries(this.limits).map(([name, value]) => `${name}=${value === Infinity ? 'unlimited' : value}`).join(', '));
     this.log.info(`Expansion limits: externalLimit=${this.expansionLimitValues.external}, internalLimit=${this.expansionLimitValues.internal}, ` +
@@ -245,6 +486,10 @@ class TXModule {
       throw new Error(`modules.tx.errorsForInvalidCodes must be true or false, not ${JSON.stringify(config.errorsForInvalidCodes)}`);
     }
     this.log.info(`Invalid codes in value set includes: ${config.errorsForInvalidCodes === true ? 'an error' : 'left out, with a warning'} (errorsForInvalidCodes)`);
+    if (config.conceptMapValueSetMatching !== undefined && typeof config.conceptMapValueSetMatching !== 'boolean') {
+      throw new Error(`modules.tx.conceptMapValueSetMatching must be true or false, not ${JSON.stringify(config.conceptMapValueSetMatching)}`);
+    }
+    this.log.info(`ConceptMap elements that name a value set: ${config.conceptMapValueSetMatching === true ? 'matched' : 'not matched'} (conceptMapValueSetMatching)`);
 
     // Optional instance code, prefixed onto every cache-id this server issues so a
     // proxy in front of several instances can route by it (see nginx.md). Checked
@@ -338,9 +583,19 @@ class TXModule {
     // Load the library from YAML
     this.log.info(`Loading library from: ${config.librarySource}`);
     this.library = new Library(config.librarySource, config.vsacCfg, this.log, this.stats, config.snomed);
+    // the rest module's endpoints, for the library's rest: sources (tx/rest/rest-source.js)
+    this.library.restEndpoints = Array.isArray(server.restEndpoints) ? server.restEndpoints : [];
+    this.library.restDatabasesDir = server.databasesDir || require('../library/server/folder-setup').databasesDir();
+    this.library.restDatabases = server.restDatabases || null;
     if (config.pruneTerminologyCache !== undefined && typeof config.pruneTerminologyCache !== 'boolean') {
       throw new Error(`modules.tx.pruneTerminologyCache must be true or false, not '${config.pruneTerminologyCache}'`);
     }
+    if (config.xmlConverter !== undefined && !XML_CONVERTERS.includes(config.xmlConverter)) {
+      throw new Error(`modules.tx.xmlConverter must be one of ${XML_CONVERTERS.join(', ')}, not '${config.xmlConverter}'`);
+    }
+    this.xmlConverter = config.xmlConverter || 'model';
+    // the XML models, by FHIR version (major.minor), loaded as the endpoints are set up
+    this.xmlModels = new Map();
     // delete the .db and .cache files and package folders in terminology-cache that aren't used
     // (once the endpoints are set up: see below)
     this.library.pruneTerminologyCacheFiles = config.pruneTerminologyCache === true;
@@ -382,8 +637,8 @@ class TXModule {
     this.textIndexStore = await prepareTextIndexes(this);
     // every cache, for the caches page and the memory guard
     this.caches = registerCaches(this);
-    // the caches page asks every process, under the launcher (library/cluster-caches.js)
-    this.cachesChannel = connectCaches(action => this.localCaches(action), process,
+    // the caches page asks every process, under the launcher (library/cluster/cluster-caches.js)
+    this.cachesChannel = connectCaches((action, arg) => this.localCaches(action, arg), process,
       { cluster: !!config.clusterRole && typeof process.send === 'function' });
     // everything the library and the endpoints use is loaded: with pruneTerminologyCache, the
     // rest of terminology-cache can go
@@ -451,6 +706,8 @@ class TXModule {
     }
 
     this.log.info(`Setting up endpoint: ${endpointPath} (FHIR v${fhirVersion}, context: ${context || 'none'})`);
+    auth.defineModule('tx', { title: 'Terminology' });
+    auth.addAdminPage('tx', { label: `Caches (${endpointPath})`, path: `${endpointPath}/caches`, description: 'empty the caches' });
 
     const router = express.Router();
 
@@ -483,6 +740,8 @@ class TXModule {
       resourceCache: this.config.sharedCache ? this.createSharedResourceCache(endpointPath) : new ResourceCache(this.stats),
       expansionCache: new ExpansionCache(this.stats, expansionCacheSize, expansionCacheMemoryThreshold, this.expansionCacheBudget)
     };
+    // the model-driven XML converter's model for this FHIR version (null: the tx/xml classes)
+    endpointInfo.xmlModel = this.xmlConverter === 'legacy' ? null : await this.xmlModelFor(fhirVersion);
     // Create the provider once for this endpoint
     endpointInfo.provider = await this.library.cloneWithFhirVersion(fhirVersion, context, endpointPath);
     for (const old of ['ecosystemResolution', 'ecosystemExcludedServers']) {
@@ -509,6 +768,7 @@ class TXModule {
     endpointInfo.resourceCache.setIdleTimeout(cacheTimeoutMs);
     endpointInfo.resourceCache.setInstanceCode(this.config.instanceCode);
     endpointInfo.resourceCache.setLimits(this.limits.cacheMaxConcepts, this.limits.cacheMaxTotalConcepts);
+    endpointInfo.resourceCache.setResendLimit(this.limits.cacheResendMaxConcepts, this.config.cacheResendPrimary === true);
     if (this.stats) {
       this.stats.addTask("Client Cache", "5 min");
     }
@@ -566,8 +826,8 @@ class TXModule {
           endpointInfo.resourceCache, endpointInfo.expansionCache
         );
       } catch (err) {
-        // an Accept-Language header that isn't valid (e.g. a region that doesn't exist) is the
-        // client's error: 400, not 500
+        // the Accept-Language entries that can't be read are left out, so this isn't expected;
+        // if the context can't be made from the request, it's still the client's error: 400, not 500
         err.statusCode = err.statusCode || 400;
         throw err;
       }
@@ -624,6 +884,8 @@ class TXModule {
       let txhtml = new TxHtmlRenderer(new Renderer(opContext, endpointInfo.provider), this.liquid, this.languages, this.i18n, endpointInfo.path);
       res.json = async (data) => {
         try {
+          // someone not logged in: the links past what they may see go to the login page
+          txhtml.loginUrlFor = req.txLoginFor ? (url => auth.loginUrl(req, url)) : null;
           // the operation's time; what follows (version conversion, serialising) is timed
           // separately: for a large resource it can be the larger part
           const serialiseStart = Date.now();
@@ -640,12 +902,13 @@ class TXModule {
           if (opContext.clientGone) {
             return abandon();
           }
-          // a stored resource that was read: our own ETag (Express's would hash the whole body,
-          // after serialising it), and a 304 at once if the client has it already. Not for HTML,
-          // where the page around the resource varies
+          // a stored resource that was read: its ETag, from where it came from (library/fhir/etags.js),
+          // and a 304 at once if the client has it already. Not for HTML, where the page around
+          // the resource varies
           if (!isHtml && req.txStoredResource === data && data && (req.method === 'GET' || req.method === 'HEAD') && res.statusCode === 200) {
             const format = xmlFmt ? 'xml' : 'json';
-            res.setHeader('ETag', storedResourceETag(data, format, endpointInfo.fhirVersion));
+            res.setHeader('ETag', storedResourceETag(data, format, endpointInfo.fhirVersion,
+              { sourcePackage: req.sourcePackage, contentHash: req.txStoredContentHash }));
             if (req.fresh) {
               res.status(304).end();
               this.log.info(`[${requestId}] ${req.method} ${format} 304 ${duration}ms 0: ${req.originalUrl} )`);
@@ -656,6 +919,7 @@ class TXModule {
 
           let responseSize;
           let result;
+          let serialisedAt = null;
 
           if (isHtml) {
             // _format=html/fragment: the rendering only, with no page around it, for a
@@ -672,10 +936,18 @@ class TXModule {
             result = res.send(html);
           } else if (xmlFmt) {
             try {
-              const xml = await this.convertResourceToXmlAsync(data, () => !opContext.clientGone);
-              responseSize = Buffer.byteLength(xml, 'utf8');
+              const parts = await this.resourceToXmlParts(data, req, () => !opContext.clientGone);
               res.setHeader('Content-Type', xmlFmt);
-              result = res.send(xml);
+              if (parts.length === 1 && typeof parts[0] === 'string') {
+                responseSize = Buffer.byteLength(parts[0], 'utf8');
+                result = res.send(parts[0]);
+              } else {
+                // a large resource: written in its parts, never joined (see toXmlChunksAsync). The
+                // time logged is the time to serialise, not to send (which is up to the client)
+                serialisedAt = Date.now();
+                responseSize = await FhirXmlBase.writeXmlParts(res, parts);
+                result = res;
+              }
             } catch (err) {
               if (err.abandoned) {
                 return abandon();
@@ -689,20 +961,36 @@ class TXModule {
               result = originalJson(data);
             }
           } else {
-            // the JSON of large arrays comes from the XML cache, when it's there (tx/json-serialise.js)
-            const jsonStr = resourceToJson(data, FhirXmlBase.fragmentCache);
+            // the JSON of large arrays comes from the XML cache, when it's there; a Bundle is made
+            // an entry at a time, letting other requests run between (tx/json-serialise.js)
+            let parts;
+            try {
+              parts = await resourceToJsonParts(data, FhirXmlBase.fragmentCache, undefined, () => !opContext.clientGone);
+            } catch (err) {
+              if (err.abandoned) {
+                return abandon();
+              }
+              throw err;
+            }
             res.setHeader('Content-Type', jsonFmt);
-            this.checkProperJson(jsonStr);
-            responseSize = Buffer.byteLength(jsonStr, 'utf8');
-            // send the string built above: res.json(data) would serialise the resource again
-            result = res.send(jsonStr);
+            if (parts.length === 1) {
+              this.checkProperJson(parts[0]);
+              responseSize = Buffer.byteLength(parts[0], 'utf8');
+              // send the string built above: res.json(data) would serialise the resource again
+              result = res.send(parts[0]);
+            } else {
+              // written in its parts, never joined (nor hashed for an ETag, as res.send would)
+              serialisedAt = Date.now();
+              responseSize = await FhirXmlBase.writeXmlParts(res, parts);
+              result = res;
+            }
           }
 
           // Log the request with request ID
           const format = isHtml ? 'html' : (xmlFmt ? 'xml' : 'json');
           let li = req.logInfo ? "(" + req.logInfo + ")" : "";
           // operation+serialising, when serialising took long enough to matter (e.g. "5+6120ms")
-          const serialiseMs = Date.now() - serialiseStart;
+          const serialiseMs = (serialisedAt ?? Date.now()) - serialiseStart;
           const timing = serialiseMs >= SERIALISE_LOG_MS ? `${duration}+${serialiseMs}ms` : `${duration}ms`;
           this.log.info(`[${requestId}] ${req.method} ${format} ${res.statusCode} ${timing} ${responseSize}: ${req.originalUrl} ${li})`);
           // a slow request: what it asked, so that it can be repeated (the line above has the url)
@@ -725,6 +1013,12 @@ class TXModule {
       next();
     });
 
+    // Who is logged in, and what needs a login (auth.loginForExpensive: see checkLogin). Before
+    // the body is parsed: a request that is refused costs nothing more
+    router.use((req, res, next) => {
+      void this.checkLogin(req, res).then(go => (go ? next() : undefined), next);
+    });
+
     // CORS is handled once at the app level (server.js, from config.server.cors).
     // Do not set Access-Control-* headers here - doing so stacks a second
     // CORS layer and produces duplicate, conflicting headers that browsers
@@ -734,6 +1028,17 @@ class TXModule {
     // Handle body that may already be read as a Buffer by app-level middleware
     router.use((req, res, next) => {
       const contentType = req.get('Content-Type') || '';
+      // the body as R5, then on
+      const finish = () => {
+        try {
+          if (req.body) {
+            req.body = convertResourceToR5(req.body, req.txEndpoint.fhirVersion);
+          }
+        } catch (e) {
+          return next(e);
+        }
+        next();
+      };
 
       // The body was bigger than the server accepts (server.maxBodyMB; see below)
       if (req.bodyTooLarge) {
@@ -746,21 +1051,48 @@ class TXModule {
         return next();
       }
 
+      // a body sent without a Content-Length (chunked) is measured once it has been read: before
+      // it is parsed, when it is FHIR JSON or XML (uncachedMaxBodyMB; see refuseUncachedBody)
+      // byteLength, not length: only a Buffer has it, so a parsed body (an object, or an array
+      // from a tampered request) can't be measured by mistake - and CodeQL can see that
+      const bodyBytes = Buffer.isBuffer(req.body) ? req.body.byteLength : Buffer.isBuffer(req.rawBody) ? req.rawBody.byteLength : NaN;
+      if (this.refuseUncachedBody(req, res, bodyBytes)) {
+        return;
+      }
+
       if (contentType.includes('application/json') ||
         contentType.includes('application/fhir+json') ||
         contentType.includes('application/json+fhir')) {
 
+        // the text as it came: application/fhir+json is still a Buffer; application/json
+        // arrives parsed, with its text alongside (server.js)
+        const text = Buffer.isBuffer(req.body) ? req.body.toString('utf8')
+          : Buffer.isBuffer(req.rawBody) ? req.rawBody.toString('utf8') : '';
+
         // If body is a Buffer, parse it
         if (Buffer.isBuffer(req.body)) {
           try {
-            const bodyStr = req.body.toString('utf8');
-            if (bodyStr) {
-              req.body = JSON.parse(bodyStr);
+            if (text) {
+              req.body = JSON.parse(text);
             }
           } catch (e) {
             this.log.error(`JSON parse error: ${e.message}`);
             return res.status(400).json(buildOperationOutcome('error', 'invalid', `Invalid JSON: ${e.message}`));
           }
+        }
+
+        // a property more than once in an object is refused: parsing kept only the last, so
+        // the request isn't the one that was sent (library/fhir/json-duplicates). Scanned a
+        // piece at a time, letting other requests run: a 40 MB body took a second or more
+        if (text) {
+          duplicatesOutcomeAsync(text, {
+            acceptLanguage: req.get('Accept-Language'),
+            resourceType: req.body && typeof req.body === 'object' ? req.body.resourceType : undefined
+          })
+            .then(duplicates => (duplicates ? res.status(400).json(duplicates) : finish()))
+            // (a failure in the scan, or in sending the answer)
+            .catch(e => next(e));
+          return;
         }
 
       } else if (contentType.includes('application/xml') ||
@@ -777,7 +1109,7 @@ class TXModule {
 
         if (xmlStr) {
           try {
-            req.body = this.convertXmlToResource(xmlStr);
+            req.body = this.xmlToResource(xmlStr, req);
           } catch (e) {
             this.log.error(`XML parse error: ${e.message}`);
             return res.status(400).json(buildOperationOutcome('error', 'invalid', `Invalid XML: ${e.message}`));
@@ -791,10 +1123,7 @@ class TXModule {
         return res.status(415).json(buildOperationOutcome('error', 'invalid', message));
       }
 
-      if (req.body) {
-        req.body = convertResourceToR5(req.body, req.txEndpoint.fhirVersion);
-      }
-      next();
+      finish();
     });
 
     app.use(express.urlencoded({ extended: true }));
@@ -941,6 +1270,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new ValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleCodeSystem(req, res);
       } finally {
         this.countRequest(endpointPath, '$validate', Date.now() - start, req);
@@ -950,6 +1280,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new ValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleCodeSystem(req, res);
       } finally {
         this.countRequest(endpointPath, '$validate', Date.now() - start, req);
@@ -961,6 +1292,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new BatchValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleCodeSystem(req, res);
       } finally {
         this.countRequest(endpointPath, '$batch', Date.now() - start, req);
@@ -970,6 +1302,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new BatchValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleCodeSystem(req, res);
       } finally {
         this.countRequest(endpointPath, '$batch', Date.now() - start, req);
@@ -980,6 +1313,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new ValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleValueSet(req, res);
       } finally {
         this.countRequest(endpointPath, '$validate', Date.now() - start, req);
@@ -989,6 +1323,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new ValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleValueSet(req, res);
       } finally {
         this.countRequest(endpointPath, '$validate', Date.now() - start, req);
@@ -1020,6 +1355,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new BatchValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleValueSet(req, res);
       } finally {
         this.countRequest(endpointPath, '$batch', Date.now() - start, req);
@@ -1029,6 +1365,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new BatchValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleValueSet(req, res);
       } finally {
         this.countRequest(endpointPath, 'validate', Date.now() - start, req);
@@ -1082,6 +1419,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new TranslateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handle(req, res, this.log);
       } finally {
         this.countRequest(endpointPath, '$translate', Date.now() - start, req);
@@ -1091,6 +1429,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new TranslateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handle(req, res, this.log);
       } finally {
         this.countRequest(endpointPath, '$translate', Date.now() - start, req);
@@ -1165,6 +1504,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new ValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleCodeSystemInstance(req, res, this.log);
       } finally {
         this.countRequest(endpointPath, '$validate', Date.now() - start, req);
@@ -1174,6 +1514,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new ValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleCodeSystemInstance(req, res, this.log);
       } finally {
         this.countRequest(endpointPath, '$validate', Date.now() - start, req);
@@ -1186,6 +1527,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new ValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleValueSetInstance(req, res, this.log);
       } finally {
         this.countRequest(endpointPath, '$validate', Date.now() - start, req);
@@ -1195,6 +1537,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new ValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleValueSetInstance(req, res, this.log);
       } finally {
         this.countRequest(endpointPath, '$validate', Date.now() - start, req);
@@ -1249,6 +1592,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new TranslateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleInstance(req, res, this.log);
       } finally {
         this.countRequest(endpointPath, '$translate', Date.now() - start, req);
@@ -1258,6 +1602,7 @@ class TXModule {
       const start = Date.now();
       try {
         let worker = new TranslateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
+        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
         await worker.handleInstance(req, res, this.log);
       } finally {
         this.countRequest(endpointPath, '$translate', Date.now() - start, req);
@@ -1470,7 +1815,7 @@ class TXModule {
           return;
         }
         let txhtml = new TxHtmlRenderer(new Renderer(req.txOpContext, req.txEndpoint.provider), this.liquid, this.languages, this.i18n, req.txEndpoint.path);
-        const content = await txhtml.buildInfoPage(source, req);
+        const content = await txhtml.buildInfoPage(source, req, res);
         const html = await txhtml.renderPage(source.name(), content, req.txEndpoint, start);
         res.setHeader('Content-Type', 'text/html');
         res.send(html);
@@ -1482,29 +1827,51 @@ class TXModule {
         this.countRequest(endpointPath, 'info', Date.now() - start, req);
       }
     };
-    router.get('/info/:id', infoHandler);
-    router.post('/info/:id', infoHandler);
+    // the session (library/security/auth), so a source can offer an administrator its actions (VSAC: resync a ValueSet)
+    // the pages that look up who is asking are rate limited, for requests that bring a login or
+    // a token - only these routes: the terminology API is heavy, anonymous and not limited here
+    const credentialLimit = rateLimit(auth.credentialLimits());
+    router.get('/info/:id', credentialLimit, auth.session, auth.csrfIfLoggedIn, infoHandler);
+    router.post('/info/:id', credentialLimit, auth.sameOrigin, auth.session, auth.form, auth.csrf, infoHandler);
 
-    // The caches page: what each cache holds; and, with modules.tx.adminPassword, emptying them
-    // (all but the client caches, or all of them). This process's caches only (tx-caches.js)
+    // The caches page: what each cache holds; and, for the server's administrators (library/security/auth),
+    // emptying them (all but the client caches, or all of them), in every process (tx-caches.js)
     const cachesHandler = async (req, res) => {
       const start = Date.now();
       try {
         let message = null;
         let action = 'report';
+        // ?show=<id>: the entries of one cache, in every process - for the administrators: they
+        // hold what clients asked (code systems, codes, language tags)
+        const show = req.method === 'GET' && typeof req.query.show === 'string' ? req.query.show : null;
+        if (show) {
+          const user = auth.currentUser(req);
+          let content;
+          if (!user || !user.isAdmin) {
+            content = '<h2>Caches</h2>\n<p>Only the server\'s administrators can see what a cache holds: <a href="' +
+              escapeHtml(auth.loginUrl(req, req.originalUrl)) + '">log in</a>.</p>\n';
+          } else {
+            content = buildCacheListPage({ answer: await this.cachesChannel.ask('list', show.substring(0, 64)) });
+          }
+          let txhtml = new TxHtmlRenderer(new Renderer(req.txOpContext, req.txEndpoint.provider), this.liquid, this.languages, this.i18n, req.txEndpoint.path);
+          const html = await txhtml.renderPage('Caches', content, req.txEndpoint, start);
+          res.setHeader('Content-Type', 'text/html');
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(html);
+          return;
+        }
         if (req.method === 'POST') {
           const body = req.body || {};
-          if (!tokenConfigured(this.config.adminPassword)) {
-            message = 'No password is configured (modules.tx.adminPassword): nothing was emptied';
-          } else if (!tokenMatches(this.config.adminPassword, typeof body.password === 'string' ? body.password : null)) {
-            message = 'Incorrect password: nothing was emptied';
+          const user = auth.currentUser(req);
+          if (!user || !user.isAdmin) {
+            message = 'Only the server\'s administrators can empty the caches: nothing was emptied';
           } else if (body.action !== 'unload' && body.action !== 'unload-all') {
             message = 'Unknown action: nothing was emptied';
           } else {
             action = body.action;
           }
         }
-        // every process, under the launcher (library/cluster-caches.js); else this one
+        // every process, under the launcher (library/cluster/cluster-caches.js); else this one
         const answer = await this.cachesChannel.ask(action);
         if (action !== 'report') {
           const done = answer.results.filter(r => r.result);
@@ -1513,9 +1880,12 @@ class TXModule {
             (action === 'unload-all' ? ', client caches included' : ', not the client caches');
           this.log.info(`Caches page: ${message}`);
         }
+        const user = auth.currentUser(req);
         const content = buildCachesPage({
           answer, message,
-          passwordConfigured: tokenConfigured(this.config.adminPassword)
+          isAdmin: !!(user && user.isAdmin),
+          csrf: res.locals._csrf || '',
+          loginUrl: auth.loginUrl(req, req.originalUrl)
         });
         let txhtml = new TxHtmlRenderer(new Renderer(req.txOpContext, req.txEndpoint.provider), this.liquid, this.languages, this.i18n, req.txEndpoint.path);
         const html = await txhtml.renderPage('Caches', content, req.txEndpoint, start);
@@ -1526,8 +1896,16 @@ class TXModule {
         this.countRequest(endpointPath, 'caches', Date.now() - start, req);
       }
     };
-    router.get('/caches', cachesHandler);
-    router.post('/caches', cachesHandler);
+    router.get('/caches', credentialLimit, auth.session, auth.csrfIfLoggedIn, cachesHandler);
+    router.post('/caches', credentialLimit, auth.sameOrigin, auth.session, auth.form, auth.csrf, cachesHandler);
+    // a form post (caches, a source's info page) with a missing or wrong CSRF token: lusca
+    // passes on an error, which is the poster's problem, not the server's
+    router.use((err, req, res, next) => {
+      if (err && typeof err.message === 'string' && err.message.startsWith('CSRF token')) {
+        return res.status(403).type('text/plain').send('The form has expired or did not come from this site - go back, reload the page and try again');
+      }
+      next(err);
+    });
 
     // ===== Fallbacks - keep these last =====
 
@@ -1666,7 +2044,7 @@ class TXModule {
    * were performed, over all the endpoints.
    */
   dailyReport({since, now}) {
-    const {plural} = require('../library/daily-report');
+    const {plural} = require('../library/server/daily-report');
     if (!this.stats) {
       return null;
     }
@@ -1694,10 +2072,10 @@ class TXModule {
    */
   createSharedResourceCache(endpointPath) {
     const { SqliteResourceCache } = require('./resource-cache-sqlite');
-    const { newCacheGeneration } = require('../library/cache-generation');
-    const folders = require('../library/folder-setup');
+    const { newCacheGeneration } = require('../library/server/cache-generation');
+    const folders = require('../library/server/folder-setup');
     const file = path.join(folders.databasesDir(), 'resource-cache.db');
-    // from server.cluster.sharedCacheMaxMB, by applyRole (library/role.js, where the default
+    // from server.cluster.sharedCacheMaxMB, by applyRole (library/cluster/role.js, where the default
     // is); 0: no cap
     const maxBytes = this.config.sharedCacheMaxBytes ?? 0;
     if (this.sharedCacheGeneration === undefined) {
@@ -1726,10 +2104,16 @@ class TXModule {
    * This process's caches, for the caches page (tx-caches.js): what each holds, after emptying
    * them if the action says so (all but the client caches, or all), then a full GC and
    * malloc_trim, so RSS shows what was let go
-   * @param {string} action - 'report', 'unload' or 'unload-all'
-   * @returns {Promise<Object>} {process, report, cleared, memory: {rss, heapUsed, heapTotal, external, before}}
+   * @param {string} action - 'report', 'unload', 'unload-all', or 'list' (the entries of one cache)
+   * @param {string} [arg] - for list: the cache's id
+   * @returns {Promise<Object>} {process, report, cleared, memory: {rss, heapUsed, heapTotal, external, before}};
+   *   for list, {process, list} (CacheRegistry.list)
    */
-  async localCaches(action) {
+  async localCaches(action, arg = null) {
+    const processName = `${this.config.clusterRole || 'server'}${this.config.instanceCode ? ' ' + this.config.instanceCode : ''}, pid ${process.pid}`;
+    if (action === 'list') {
+      return { process: processName, list: this.caches ? this.caches.list(arg) : null };
+    }
     let cleared = null;
     let before = null;
     if (action === 'unload' || action === 'unload-all') {
@@ -1748,7 +2132,7 @@ class TXModule {
     }
     const mem = process.memoryUsage();
     return {
-      process: `${this.config.clusterRole || 'server'}${this.config.instanceCode ? ' ' + this.config.instanceCode : ''}, pid ${process.pid}`,
+      process: processName,
       report: this.caches ? this.caches.report() : [],
       cleared,
       memory: { rss: mem.rss, heapUsed: mem.heapUsed, heapTotal: mem.heapTotal, external: mem.external, before }
@@ -1886,11 +2270,101 @@ class TXModule {
   }
 
   /**
-   * convertResourceToXml, letting other requests run while a large resource is
-   * serialised (see FhirXmlBase.toXmlAsync)
+   * The XML model for a FHIR version, from its core package (fetched through the library's
+   * package manager, so the library keeps it), kept for the endpoints that share it. null, with
+   * a warning, when it can't be had: the endpoint uses the tx/xml classes
+   * @param {string} fhirVersion
+   * @returns {Promise<Object|null>}
    */
-  async convertResourceToXmlAsync(res, stillWanted = null) {
-    return FhirXmlBase.toXmlAsync(() => this.convertResourceToXml(res), stillWanted);
+  async xmlModelFor(fhirVersion) {
+    const mm = String(fhirVersion).split('.').slice(0, 2).join('.');
+    if (!this.xmlModels.has(mm)) {
+      const corePackage = XML_CORE_PACKAGES[mm];
+      let model = null;
+      if (!corePackage) {
+        this.log.warn(`No XML model for FHIR ${fhirVersion}: its endpoints use the tx/xml classes`);
+      } else {
+        try {
+          model = await fhirXml.loadXmlModel({ corePackage, packageManager: this.library.packageManager, cacheFolder: this.library.cacheFolder });
+          this.log.info(`XML (${this.xmlConverter}): the model for FHIR ${mm}, from ${corePackage}`);
+        } catch (e) {
+          this.log.warn(`The XML model for FHIR ${mm} (${corePackage}) couldn't be loaded: ${e.message}. Its endpoints use the tx/xml classes`);
+        }
+      }
+      this.xmlModels.set(mm, model);
+    }
+    return this.xmlModels.get(mm);
+  }
+
+  /**
+   * A response as XML, in parts (see FhirXmlBase.toXmlChunksAsync, fhirXml.toXmlChunks): by the
+   * model-driven converter or the tx/xml classes (modules.tx.xmlConverter). Comparing, the
+   * classes' XML is the answer, and the converter's is compared with it afterwards
+   * @param {Object} data
+   * @param {Object} req
+   * @param {Function} stillWanted
+   * @returns {Promise<Array<string|Buffer>>}
+   */
+  async resourceToXmlParts(data, req, stillWanted) {
+    const model = req.txEndpoint ? req.txEndpoint.xmlModel : null;
+    if (model && this.xmlConverter === 'model') {
+      return fhirXml.toXmlChunks(data, model, { pretty: true, stillWanted, cache: FhirXmlBase.fragmentCache });
+    }
+    const parts = await FhirXmlBase.toXmlChunksAsync(() => this.convertResourceToXml(data), stillWanted);
+    if (model && this.xmlConverter === 'compare') {
+      setImmediate(() => {
+        void this.compareXmlOut(data, parts, model, req.originalUrl).catch(e => this.log.warn(`XML compare: ${req.originalUrl}: ${e.message}`));
+      });
+    }
+    return parts;
+  }
+
+  /** The tx/xml classes' XML and the converter's, read back (by the converter), compared */
+  async compareXmlOut(data, parts, model, url) {
+    const legacy = parts.map(p => (typeof p === 'string' ? p : p.toString('utf8'))).join('');
+    let mine;
+    try {
+      mine = fhirXml.toXml(data, model);
+    } catch (e) {
+      this.log.warn(`XML compare: ${url}: the converter can't write this ${data.resourceType}: ${e.message}`);
+      return;
+    }
+    let a;
+    try {
+      a = fhirXml.fromXml(legacy, model);
+    } catch (e) {
+      this.log.warn(`XML compare: ${url}: the tx/xml classes' ${data.resourceType} isn't FHIR XML the converter can read: ${e.message}`);
+      return;
+    }
+    const b = fhirXml.fromXml(mine, model);
+    const diffs = xmlDifferences(a, b, data.resourceType, []);
+    if (diffs.length) {
+      this.log.warn(`XML compare: ${url}: the tx/xml classes' ${data.resourceType} and the converter's differ: ${diffs.slice(0, 5).join('; ')}${diffs.length > 5 ? ` (and ${diffs.length - 5} more)` : ''}`);
+    }
+  }
+
+  /**
+   * A request body from XML: by the model-driven converter or the tx/xml classes
+   * (modules.tx.xmlConverter). Comparing, the classes' result is used, and the converter's
+   * compared with it
+   */
+  xmlToResource(xml, req) {
+    const model = req.txEndpoint ? req.txEndpoint.xmlModel : null;
+    if (model && this.xmlConverter === 'model') {
+      return fhirXml.fromXml(xml, model);
+    }
+    const data = this.convertXmlToResource(xml);
+    if (model && this.xmlConverter === 'compare') {
+      try {
+        const diffs = xmlDifferences(data, fhirXml.fromXml(xml, model), data.resourceType, []);
+        if (diffs.length) {
+          this.log.warn(`XML compare: ${req.originalUrl}: the request's ${data.resourceType}, read by the tx/xml classes and by the converter, differs: ${diffs.slice(0, 5).join('; ')}`);
+        }
+      } catch (e) {
+        this.log.warn(`XML compare: ${req.originalUrl}: the converter can't read the request's ${data.resourceType}: ${e.message}`);
+      }
+    }
+    return data;
   }
 
   convertResourceToXml(res) {
@@ -2083,6 +2557,27 @@ class TXModule {
     return limit;
   }
 
+}
+
+/**
+ * Where two resources differ (paths), for comparing XML converters (modules.tx.xmlConverter
+ * compare)
+ */
+function xmlDifferences(a, b, where, out) {
+  if (out.length >= 20) {
+    return out;
+  }
+  if (a === b || JSON.stringify(a) === JSON.stringify(b)) {
+    return out;
+  }
+  if (a && b && typeof a === 'object' && typeof b === 'object' && Array.isArray(a) === Array.isArray(b)) {
+    for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      xmlDifferences(a[k], b[k], Array.isArray(a) ? `${where}[${k}]` : `${where}.${k}`, out);
+    }
+    return out;
+  }
+  out.push(`${where}: ${JSON.stringify(a)?.substring(0, 60)} / ${JSON.stringify(b)?.substring(0, 60)}`);
+  return out;
 }
 
 module.exports = TXModule;

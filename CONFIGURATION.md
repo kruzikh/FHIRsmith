@@ -76,8 +76,7 @@ Create a `config.json` file in your data directory (use `config-template.json` a
   "server": {
     "port": 3000,
     "cors": {
-      "origin": "*",
-      "credentials": true
+      "origin": "*"
     }
   },
   "modules": {
@@ -86,11 +85,45 @@ Create a `config.json` file in your data directory (use `config-template.json` a
 }
 ```
 
+`server.cors` is handed to the [cors](https://www.npmjs.com/package/cors) package. Don't set
+`"credentials": true`: with it, browsers let a script on another site - one on the same domain,
+such as `build.fhir.org` for `tx.fhir.org` - read what the logged in user sees. API clients send
+their token in a header, which needs no credentials mode. (The server also ignores a login
+cookie on a request whose `Origin` is another site.) `node server.js --check` warns about it.
+
 | Option | Default | Description |
 |---|---|---|
 | `server.maxBodyMB` | `50` | Largest request body accepted, in MB. A body is read whole into memory before it is parsed, so this bounds what one request can take. A bigger body gets a 413: an OperationOutcome (too-costly) on a tx endpoint, and the module's own handling elsewhere. The largest IG Publisher request seen on build.fhir.org was 1.39 MB, so 50 leaves plenty of room. The ips module reads its own bodies, with its own limit |
 
 Behind nginx, nginx's `client_max_body_size` is checked first. If it is lower than `maxBodyMB`, nginx refuses a bigger body with its own 413 HTML page before FHIRsmith sees it, so set it at or above `maxBodyMB` to get FHIRsmith's OperationOutcome; if it is higher, `maxBodyMB` applies. Requests of over 100 MB have been seen, caused by client-side issues: choose `maxBodyMB` (default 50) and the nginx limit with that in mind. See [nginx.md](nginx.md).
+
+### Home page
+
+The home page has a panel for each module that is on: its picture, a line with its title and
+what it does, and a line with the links to its end points. `homePage` sets the order of the
+panels, and a module's title and description:
+
+```json
+"homePage": {
+  "order": ["tx", "rest", "packages"],
+  "modules": {
+    "tx": { "title": "Terminology", "description": "Terminology services for the FHIR community" },
+    "testing": { "hide": true }
+  }
+}
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `homePage.order` | the order below | The modules named come first, in this order; the others after them, in the default order |
+| `homePage.modules.[module].title` | the module's | The title on the panel's first line (plain text) |
+| `homePage.modules.[module].description` | the module's | What follows it on that line (plain text) |
+| `homePage.modules.[module].hide` | `false` | `true`: no panel for the module. It still runs, and its pages and end points are still there for anyone who has the address |
+
+The modules, in the default order: `packages`, `keys` (the keystore), `xig`, `shl`, `vcl`,
+`registry`, `publisher`, `ext-tracker`, `testing`, `tester`, `ips`, `rest`, `folder`, `tx`. A
+module's picture is `static/assets/images/[name].png` (64x64), where the name is the module's,
+except `extension-tracker` for `ext-tracker`; a module without one has a blank space instead.
 
 ### Memory
 
@@ -112,7 +145,9 @@ with `--role`). Their settings are in `server.cluster`, documented with the arra
 [cluster.md](cluster.md): the launcher's (`workers`, `maxOutstanding`, `queueSeconds`,
 `recycleSeconds`, the fast lane, ...) under
 [The launcher](cluster.md#the-launcher-clusterjs), and what the processes share
-(`sharedCache`, `cacheAffinity`, `sharedCacheMaxMB`, `sharedClosure`) under
+(`sharedCache`, `cacheAffinity`, `sharedCacheMaxMB`, `sharedClosure`, `workerModules`, for
+workers that serve the rest module too, and `jobsProcess`, for the rest module's jobs process)
+under
 [Options](cluster.md#options). With no role, `server.cluster` is ignored.
 The status panel's snapshot of every process (`statusSeconds`) is under
 [Status](cluster.md#status).
@@ -162,7 +197,7 @@ nothing - is logged as a warning, with the requests that were in flight when it 
 finished as it ended first (most likely the one that held it):
 `Event loop blocked for 12.3s; in flight when it began: GET /r4/CodeSystem?url=... (finished as it ended), ...`.
 Each one is counted too, for the daily report (below). This isn't configurable; `stallReportSeconds`
-is for the long ones, while they are still going on (`library/block-monitor.js`).
+is for the long ones, while they are still going on (`library/server/block-monitor.js`).
 
 Errors that are the answer to a request - a client error (4xx) such as an unknown code, an unknown code system or cache-id, or a bad `Accept-Language` - aren't logged: the request's own log line has its status. They are logged (with their stack) when `level` is `debug`.
 
@@ -215,11 +250,13 @@ counts in the statistics database for the period. The modules that report:
 
 | Module | Reports |
 |---|---|
+| Users and logins ([library/security/auth](library/security/auth/README.md)), first, when there are any accounts | logins (with a password, with GitHub, with Google), failed logins (altogether, for names that aren't accounts, and for each account), the user accounts (disabled, new), and the sessions logged in now |
 | Terminology server | how many of each operation were performed, over all its endpoints |
 | Terminology server registry | client requests answered by the API, servers registered, and any server that answered none of the registry's scans in the period |
 | Packages | packages served (tarball downloads) and new package versions found by the crawler |
 | XIG | pages served, and whether the database could be accessed (and whether the last download failed) |
 | Testing | pages served, test reports received, and the number held |
+| Tester | test runs asked for, and the number kept |
 | SMART Health Links | QR codes created (SMART Health Links and Verifiable Health Links), link accesses, and the documents stored to serve them |
 | IPS | pages served, IPS documents received, and the number stored |
 | Publisher | publication runs started, and how many finished successfully |
@@ -238,6 +275,39 @@ counts in the statistics database for the period. The modules that report:
 | `SUPPRESS_LOGS` | `true`: the log isn't written to the console unless `logging.console` says it is - this changes the default (the log files are written either way). CI runs the tests with it: the code under test logs tens of thousands of lines, which bury the results and get the job's log truncated | not set |
 | `UV_THREADPOOL_SIZE` | Threads in libuv's pool, which runs the sqlite3 queries (LOINC, RxNorm, ICD-11, VSAC, the packages and XIG databases), file reads and async gzip. Node's own default is 4, which a few slow queries can fill, holding everything else up. Each process (each cluster worker) has its own pool | `16` |
 
+## Users and logins
+
+The top-level `auth` block configures the server's one login system: the users, roles and API
+tokens of every module, who the administrators are, and logging in with GitHub and Google. See
+[library/security/auth/README.md](library/security/auth/README.md). In brief:
+
+```json
+"auth": {
+  "sessionSecret": "a long random string",
+  "administrators": ["you@example.org", "github:yourname", "google:you@gmail.com"],
+  "github": { "clientId": "...", "clientSecret": "..." },
+  "google": { "clientId": "....apps.googleusercontent.com", "clientSecret": "..." }
+}
+```
+
+An administrator's password is set from a link: *Forgotten your password?* on the login page
+(emailed, so `email` must be configured), or `node server.js --password-link you@example.org` on
+the server.
+
+## Keys
+
+The top-level `keystore` block turns on the server's key store: public keys anyone can see at
+`/keys` (and as a JWKS at `/keys/jwks.json`), uploaded by users, and key pairs the server makes
+and holds for users and for itself, to sign with when a module asks. See
+[library/security/keystore/README.md](library/security/keystore/README.md).
+
+```json
+"keystore": { "enabled": true }
+```
+
+The private keys are in a database of their own (`keystore-private.db`, mode 0600) in the
+databases folder.
+
 ## Modules
 
 Each module has its own entry under `modules`, documented with the module:
@@ -249,13 +319,28 @@ Each module has its own entry under `modules`, documented with the module:
 | `packages` - package server | [packages/readme.md](packages/readme.md) |
 | `shl` - SMART Health Links | [shl/readme.md](shl/readme.md) |
 | `ips` - IPS documents | [ips/readme.md](ips/readme.md) |
+| `rest` - FHIR REST servers | [rest/README.md](rest/README.md#configuration) |
 | `testing` - test reports | [testing/readme.md](testing/readme.md) |
+| `tester` - testing FHIR servers | [tester/README.md](tester/README.md) |
 | `folder` | [folder/readme.md](folder/readme.md) |
-| `npmprojector` | [npmprojector/readme.md](npmprojector/readme.md) |
-| `token` | [token/security_guide.md](token/security_guide.md) |
 | `xig` | [xig/readme.md](xig/readme.md) |
 | `vcl` | [vcl/readme.md](vcl/readme.md) |
 | `publisher` | [publisher/readme.md](publisher/readme.md) |
+
+## Upgrading to the single login
+
+The modules' own logins, users and passwords are gone: the server has one login system
+([library/security/auth](library/security/auth/README.md)). Users are not carried over - start again:
+
+1. add the `auth` block (above): `sessionSecret`, and yourself in `administrators`
+2. set your password (*Forgotten your password?*, or `node server.js --password-link {email}`), or log in with GitHub or Google
+3. give users the modules' roles on `/auth/admin/users` (IPS project managers also on the IPS projects page), and make API tokens for the software that used the old shared tokens (testing submissions and deletes, `/shl/create`, folder uploads, a secured registry's clients)
+4. take the old settings out. Until then they are warnings in the log and in `--check`, and the old shared tokens are no longer accepted - but a registry with `security.apiToken` or `users`, and a testing module with `token`, stay closed rather than open
+
+The table of old settings and what replaces each is in [library/security/auth/README.md](library/security/auth/README.md#upgrading).
+Two to keep: copy `modules.ips.sessionSecret` to `modules.ips.aiKeySecret` if projects keep
+their own AI keys (they were encrypted with it), and in a pool of instances behind one host
+name, share `auth.database` and `auth.sessionSecret` between them ([nginx.md](nginx.md)).
 
 ## Upgrading to 1.0.0
 
@@ -315,6 +400,11 @@ has the detail.
 - **`pruneTerminologyCache`** (new, default false): delete the databases, caches and packages
   in `terminology-cache` that the library no longer uses. Turn it on for a server that has the
   data directory to itself.
+- **XML** in the tx module is now written and read by the converter the rest module uses,
+  driven by the core StructureDefinitions (fetched through the package cache: hl7.fhir.r4.core
+  and hl7.fhir.r5.core). **`xmlConverter`** (new, default `model`) can go back to the old
+  classes (`legacy`), or use them and log where the converter differs (`compare`). See
+  tx/README.md.
 - **`instanceCode`** is checked at startup, and a cluster master needs one.
 - **VSAC** (`vsacCfg`): the default `baseUrl` is https (an http one is logged as a warning);
   value sets are read from the database when asked for, with a cache sized by `valueSetCacheMB`
