@@ -28,6 +28,30 @@ class FilterExecutionContext {
   }
 }
 
+// include filters that select by concept: one that names a code the code system doesn't have is
+// reported by the workers (expand.js ValueSetExpander.#filterNamesUnknownCode, validate.js
+// filterNamesUnknownCode)
+const UNKNOWN_CONCEPT_FILTER_PROPS = new Set(['concept', 'code']);
+const UNKNOWN_CONCEPT_FILTER_OPS = new Set(['=', 'is-a', 'is-not-a', 'descendent-of', 'child-of', 'descendent-leaf', 'generalizes', 'in']);
+
+/**
+ * The codes an include filter that selects by concept names: its value, or for `in`, each code
+ * of its comma separated list. [] for any other filter. This is the default of
+ * CodeSystemProvider.filterConceptCodes; a provider whose other filter properties take codes
+ * as values (SNOMED CT: moduleId, attributes) says more
+ * @param {Object} fc - the filter (property, op, value)
+ * @returns {string[]}
+ */
+function filterConceptCodes(fc) {
+  if (!fc || !fc.value || !UNKNOWN_CONCEPT_FILTER_PROPS.has(fc.property) || !UNKNOWN_CONCEPT_FILTER_OPS.has(fc.op)) {
+    return [];
+  }
+  if (fc.op === 'in') {
+    return String(fc.value).split(',').map(c => c.trim()).filter(c => c.length > 0);
+  }
+  return [fc.value];
+}
+
 class CodeSystemProvider {
 
   /**
@@ -39,6 +63,38 @@ class CodeSystemProvider {
    * @type {CodeSystem[]}
    */
   supplements;
+
+  /**
+   * The languages displays are in (display(), the supplements' displays): those the request asked
+   * for. Accept-Language unless the operation says otherwise - $lookup's displayLanguage (A14).
+   * opContext.langs is still what messages are in
+   * @type {Languages|null}
+   */
+  _displayLanguages = null;
+
+  /** @returns {Languages} the languages displays are in (see _displayLanguages) */
+  displayLanguages() {
+    return this._displayLanguages || this.opContext.langs;
+  }
+
+  /**
+   * The languages displays are to be in, for an operation that has its own (displayLanguage);
+   * a wildcard is left out - display() takes the code system's display when nothing matches
+   * @param {Languages|null} languages
+   */
+  useDisplayLanguages(languages) {
+    if (!languages) {
+      this._displayLanguages = null;
+      return;
+    }
+    const langs = new Languages(languages.definitions || null);
+    for (const l of languages.languages || languages) {
+      if (l && l.code !== '*') {
+        langs.add(l);
+      }
+    }
+    this._displayLanguages = langs;
+  }
 
   constructor(opContext, supplements = null) {
     this.opContext = opContext;
@@ -66,6 +122,10 @@ class CodeSystemProvider {
       if (!(supplement instanceof CodeSystem)) {
         throw new Error(`Supplement ${index} must be a CodeSystem instance, got ${typeof supplement}`);
       }
+      // a supplement changes what the code system says, so one with implicit rules or a modifier
+      // extension the server doesn't understand can't be used (whatever provider it supplements)
+      Extensions.checkNoImplicitRules(supplement, 'CODESYSTEM_IMPLICIT_RULES_UNKNOWN', 'code system', supplement.vurl);
+      Extensions.checkNoModifiersAnywhere(supplement, 'CODESYSTEM_MODIFIER_EXTENSION_UNKNOWN', 'code system', supplement.vurl);
     });
   }
 
@@ -211,12 +271,14 @@ class CodeSystemProvider {
    * contain, computed WITHOUT materialising them - used by the count=0 (count
    * only) expansion fast path. `excludeInactive` mirrors the expansion's
    * active-only handling. Defaults to totalCount(); providers that distinguish
-   * active from inactive override this to honour excludeInactive.
+   * active from inactive override this to honour excludeInactive. Returns null
+   * when excludeInactive is asked for and the provider can't count that way
+   * (the caller then walks the codes)
    * @param {boolean} excludeInactive
-   * @returns {integer}
+   * @returns {integer|null}
    */
-  async countAllCodes(excludeInactive) {  // eslint-disable-line no-unused-vars
-    return await this.totalCount();
+  async countAllCodes(excludeInactive) {
+    return excludeInactive ? null : await this.totalCount();
   }
 
   /**
@@ -448,9 +510,24 @@ class CodeSystemProvider {
   hasParents() { return false; }
 
   /**
+   * @returns {string|null} what the code system's hierarchy means (CodeSystem.hierarchyMeaning: is-a,
+   *   part-of, grouped-by, classified-with), if it says; null means is-a
+   */
+  hierarchyMeaning() { return null; }
+
+  /**
    * @returns {string} true if the code system nominates an enumeration to use in place of iterating (UCUM)
    */
   specialEnumeration() { return null; }
+
+  /**
+   * Whether the code system's displays are only advisory (UCUM): they don't have the standing of
+   * other code systems' displays. A display that doesn't match one is only a hint (information),
+   * not a warning or error, and when a value set gives its own display for a code, the code
+   * system's display isn't returned alongside it in an expansion as the correct one
+   * @returns {boolean}
+   */
+  displaysAreOnlyAdvisory() { return false; }
 
   /**
    * @param {string} url the supplement of interest
@@ -532,39 +609,37 @@ class CodeSystemProvider {
 
   _displayFromSupplements(code) {
     assert(typeof code === 'string', 'code must be string');
-    if (this.supplements) {
-      const concepts = [];
-      // displays have preference
-      for (const supplement of this.supplements) {
-        // Check if supplement language matches and has displays
-        if (this.resourceLanguageMatches(supplement.jsonObj, this.opContext.langs, false)) {
-          // Check if any concept has a display
-          const concept= supplement.getConceptByCode(code);
-          if (concept) {
-            if (concept.display) {
-              return concept.display;
-            }
-            concepts.push(concept);
-          }
+    if (!this.supplements) {
+      return null;
+    }
+    const langs = this.displayLanguages();
+    // displays have preference: one in a supplement whose language the request asked for
+    for (const supplement of this.supplements) {
+      if (this.resourceLanguageMatches(supplement.jsonObj, langs, false)) {
+        const concept = supplement.getConceptByCode(code);
+        if (concept && concept.display) {
+          return concept.display;
         }
       }
-      // Check concept designations for display uses
-      for (const concept in concepts) {
-        if (concept.designation) {
-          for (const designation of concept.designation) {
-            if (CodeSystem.isUseADisplay(designation.use) && this.opContext.langs.hasMatch(designation.language)) {
-              return designation.value;
-            }
-          }
+    }
+    // then a designation for display in a language the request asked for, in any supplement - a
+    // supplement's language says nothing about its designations' (a language pack may be declared
+    // en, with de designations); one without a language is in its supplement's (A13)
+    for (const supplement of this.supplements) {
+      const concept = supplement.getConceptByCode(code);
+      for (const designation of (concept && concept.designation) || []) {
+        const lang = designation.language || supplement.jsonObj.language;
+        if (lang && CodeSystem.isUseADisplay(designation.use) && this.resourceLanguageMatches({ language: lang }, langs, false)) {
+          return designation.value;
         }
       }
-      // still here? try again, for any non-language display
-      for (const supplement of this.supplements) {
-        if (!supplement.jsonObj.language) {
-          const concept= supplement.getConceptByCode(code);
-          if (concept && concept.display) {
-            return concept.display;
-          }
+    }
+    // still here? try again, for any non-language display
+    for (const supplement of this.supplements) {
+      if (!supplement.jsonObj.language) {
+        const concept = supplement.getConceptByCode(code);
+        if (concept && concept.display) {
+          return concept.display;
         }
       }
     }
@@ -945,6 +1020,25 @@ class CodeSystemProvider {
   async doesFilter(prop, op, value) { return false; }
 
   /**
+   * The codes of this code system that an include filter names: the workers check each is there
+   * before the filter is used (expand.js #filterNamesUnknownCode, validate.js
+   * filterNamesUnknownCode), and an unknown one is reported as errorsForInvalidCodes says.
+   *
+   * The default is a filter that selects by concept (`concept` or `code`, with `=`, `is-a`,
+   * `is-not-a`, `descendent-of`, `child-of`, `descendent-leaf`, `generalizes`, `in`): its value,
+   * or for `in`, each code of its list. A provider with other filter properties whose values are
+   * codes adds them (SNOMED CT: moduleId and attributes)
+   *
+   * @param {String} prop
+   * @param {ValueSetFilterOperator} op
+   * @param {String} value
+   * @returns {String[]} the codes ([] for a filter that names none)
+   */
+  filterConceptCodes(prop, op, value) {
+    return filterConceptCodes({ property: prop, op, value });
+  }
+
+  /**
    * gets a single context in which filters will be evaluated. The server doesn't doesn't make use of this context;
    * it's only use is to be passed back to the CodeSystem provider so it can make use of it to organise the filter process
    *
@@ -1181,9 +1275,9 @@ class CodeSystemProvider {
    * register the concept maps that are implicitly defined as part of the code system
    *
    * @param {ConceptMap[]} conceptMaps
-   *
+   * @returns {Promise<void>}
    */
-  registerConceptMaps(list) {}
+  async registerConceptMaps(list) {}
 
 
   /**
@@ -1516,5 +1610,8 @@ module.exports = {
   CodeSystemProvider,
   CodeSystemContentMode,
   CodeSystemFactoryProvider,
-  cannotDetermineSubsumption
+  cannotDetermineSubsumption,
+  filterConceptCodes,
+  UNKNOWN_CONCEPT_FILTER_PROPS,
+  UNKNOWN_CONCEPT_FILTER_OPS
 };

@@ -351,8 +351,9 @@ describe('$closure (enabled)', () => {
       await post(app, params(name('checked'), reset, txResource,
         { name: 'check-system-version', valueCanonical: SYS + '|9.9.9' }));
       const res = await post(app, params(name('checked'), concept('code2')));
-      // the version rule is applied as it would be on $validate-code: there is no 9.9.9
-      expect(res.status).toBe(422);
+      // the version rule is applied as it would be on $validate-code: check-system-version
+      // doesn't choose the version, so the one there is is used, and isn't 9.9.9
+      expect(res.status).toBe(400);
       expect(res.body.resourceType).toBe('OperationOutcome');
       expect(issueText(res)).toMatch(/9\.9\.9/);
     });
@@ -631,7 +632,7 @@ describe('ClosureStore', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'closure-'));
     const db = path.join(dir, 'old.db');
     try {
-      const Database = require('better-sqlite3');
+      const Database = require('../../library/sql/better-sqlite3');
       const old = new Database(db);
       old.exec(`
         CREATE TABLE closure_table (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, version INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL, last_used TEXT NOT NULL);

@@ -1,4 +1,5 @@
 const {VersionUtilities} = require("../../library/fhir/version-utilities");
+const { drain, mapShared } = require("./xv-shared");
 
 /**
  * Converts input Bundle to R5 format (modifies input object for performance)
@@ -9,14 +10,19 @@ const {VersionUtilities} = require("../../library/fhir/version-utilities");
  */
 
 function bundleToR5(jsonObj, sourceVersion) {
-  const { convertResourceToR5 } = require("./xv-resource");
+  return drain(bundleToR5G(jsonObj, sourceVersion));
+}
+
+/** bundleToR5, as a generator (see convertResourceToR5G) @private */
+function* bundleToR5G(jsonObj, sourceVersion) {
+  const { convertResourceToR5G } = require("./xv-resource");
 
   if (VersionUtilities.isR5Ver(sourceVersion)) {
     return jsonObj; // No conversion needed
   }
 
   for (let be of jsonObj.entry || []) {
-    convertResourceToR5(be.resource, sourceVersion);
+    yield* convertResourceToR5G(be.resource, sourceVersion);
   }
   return jsonObj;
 }
@@ -32,7 +38,17 @@ function bundleFromR5(r5Obj, targetVersion) {
   const {convertResourceFromR5} = require("./xv-resource");
 
   if (VersionUtilities.isR5Ver(targetVersion)) {
-    return r5Obj; // No conversion needed
+    if (!Array.isArray(r5Obj.entry)) {
+      return r5Obj;
+    }
+    const entry = mapShared(r5Obj.entry, be => {
+      if (!be || !be.resource) {
+        return be;
+      }
+      const resource = convertResourceFromR5(be.resource, targetVersion);
+      return resource === be.resource ? be : { ...be, resource };
+    });
+    return entry === r5Obj.entry ? r5Obj : { ...r5Obj, entry };
   }
 
   // Clone the object to avoid modifying the original
@@ -67,4 +83,4 @@ function bundleFromR5(r5Obj, targetVersion) {
   return bundle;
 }
 
-module.exports = { bundleToR5, bundleFromR5 };
+module.exports = { bundleToR5, bundleToR5G, bundleFromR5 };

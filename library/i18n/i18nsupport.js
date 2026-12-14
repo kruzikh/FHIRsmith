@@ -142,8 +142,8 @@ class I18nSupport {
       return messageId; // Fallback to message ID if not found
     }
 
-    // Substitute parameters {0}, {1}, etc.
-    return this._substituteParameters(message.trim(), parameters).replaceAll("''", "'");
+    // Unescape ICU '' in the template before substituting parameters so values starting with ' are preserved
+    return this._substituteParameters(message.trim().replaceAll("''", "'"), parameters);
   }
 
   _formatMessagePluralFromBundle(bundles, languages, messageId, count, parameters = []) {
@@ -166,8 +166,8 @@ class I18nSupport {
     // Prepend count as parameter 0, shift other parameters
     const allParameters = [count.toString(), ...parameters];
 
-    // Substitute parameters {0}, {1}, etc.
-    return this._substituteParameters(message, allParameters).replaceAll("''", "'");
+    // Unescape ICU '' in the template before substituting parameters
+    return this._substituteParameters(message.replaceAll("''", "'"), allParameters);
   }
 
   /**
@@ -275,11 +275,12 @@ function englishMessage(messageId, parameters = []) {
   if (!english) {
     english = getProperties(fs.readFileSync(path.join(__dirname, '..', '..', 'translations', 'Messages.properties'), 'utf8'));
   }
-  const message = english[messageId];
+  // (own keys only: an id like 'constructor' is not a message)
+  const message = Object.prototype.hasOwnProperty.call(english, messageId) ? english[messageId] : null;
   if (!message) {
     return messageId;
   }
-  return I18nSupport.prototype._substituteParameters(message.trim(), parameters).replaceAll("''", "'");
+  return I18nSupport.prototype._substituteParameters(message.trim().replaceAll("''", "'"), parameters);
 }
 
 let shared = null;

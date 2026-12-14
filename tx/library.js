@@ -17,13 +17,8 @@ const {UcumService} = require("./library/ucum-service");
 const {readFileSync} = require("fs");
 const https = require('https');
 const http = require('http');
-const {LoincServicesFactory} = require("./cs/cs-loinc");
-const {RxNormServicesFactory} = require("./cs/cs-rxnorm");
 const {NdcServicesFactory} = require("./cs/cs-ndc");
 const {UniiServicesFactory} = require("./cs/cs-unii");
-const {SnomedServicesFactory} = require("./cs/cs-snomed");
-const {SnomedFileReader} = require("./sct/structures");
-const {SnomedLoadConfig} = require("./sct/load-config");
 const {CPTServicesFactory} = require("./cs/cs-cpt");
 const {OMOPServicesFactory} = require("./cs/cs-omop");
 const {ICD11ServicesFactory} = require("./cs/cs-icd11");
@@ -36,7 +31,6 @@ const {ListCodeSystemProvider} = require("./cs/cs-provider-list");
 const { Provider, CodeSystemMap } = require("./provider");
 const {I18nSupport} = require("../library/i18n/i18nsupport");
 const folders = require('../library/server/folder-setup');
-const memoryGuard = require('../library/monitor/memory-guard');
 const {VSACValueSetProvider} = require("./vs/vs-vsac");
 const { OCLCodeSystemProvider, OCLSourceCodeSystemFactory } = require('./ocl/cs-ocl');
 const { OCLValueSetProvider } = require('./ocl/vs-ocl');
@@ -49,6 +43,8 @@ const { checkIdPrefix } = require("./library/resource-ids");
 const LOCAL_SOURCE_CACHE_PREFIX = 'folder-source-';
 // how long an unused folder-source-* cache is kept, in case another Library is using it
 const LOCAL_SOURCE_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
+// where packages come from when modules.tx.packageServers isn't set
+const DEFAULT_PACKAGE_SERVERS = ['https://packages2.fhir.org/packages'];
 // an unused .db or .cache file or package folder changed more recently than this isn't pruned
 // (see pruneUnusedCaches)
 const PRUNE_MIN_AGE = 24 * 60 * 60 * 1000;
@@ -79,12 +75,10 @@ async function folderSize(dir) {
  * based on the stated FHIR version, and the other (optional) context information
  *
  */
-// the code system each sqlite-v2 source type's file must hold (loadSqliteV2)
-const SQLITE_V2_SYSTEMS = {
-  'snomed-v2': 'http://snomed.info/sct',
-  'loinc-v2': 'http://loinc.org',
-  'rxnorm-v2': 'http://www.nlm.nih.gov/research/umls/rxnorm'
-};
+// the code system each sqlite-v2 source type's file must hold (loadSqliteV2); `sqlite-v2`: any,
+// the one the file names
+const memoryGuard = require('../library/monitor/memory-guard');
+const { SQLITE_V2_SYSTEMS, SQLITE_V2_ALIASES, classicFileHint, isNotV2FileError } = require('./library/terminology-file-sources');
 
 class Library {
   /**
@@ -161,6 +155,14 @@ class Library {
   restDatabasesDir = null;
   restDatabases = null;
   /**
+   * {Object|null} modules.mappings (set by tx.js, when the module is enabled): the tx endpoint
+   * that is its txServer publishes the code systems it loaded (mappingsSetFor);
+   * mappingsDatabase: an open database to use instead (tests)
+   */
+  mappingsConfig = null;
+  mappingsDatabase = null;
+  mappingsProviderSet = null;
+  /**
    * {string|null} with several processes on one data directory (cluster.md), a name every
    * process in the cluster shares (the master's role): the folder-source-* caches are the
    * master's, named folder-source-<tag>-<hash>. The master builds each in a temporary sibling
@@ -184,17 +186,10 @@ class Library {
   mimeTypesReadOnly = false;
 
   /**
-   * {boolean} a tx-worker (cluster.md): the LOINC, RxNorm, NDC, UNII, CPT and OMOP databases
-   * are the master's, which sets them up (LOINC's journal mode, the LOINC and RxNorm indexes)
-   * before the workers start. This process opens them read-only
+   * {boolean} a tx-worker (cluster.md): the NDC, UNII, CPT and OMOP databases are the master's,
+   * which sets them up before the workers start. This process opens them read-only
    */
   terminologyDatabasesReadOnly = false;
-
-  /**
-   * {number|undefined} modules.tx.loincConnections: how many connections LOINC requests share;
-   * 0, each request opens its own (LoincServicesFactory)
-   */
-  loincConnections = undefined;
 
   /**
    * {string|null} 'leader', 'follower', or null (no cluster): how the OCL providers behave.
@@ -251,15 +246,15 @@ class Library {
    * @param {object} vsacCfg
    * @param {object} log
    * @param {object} stats
-   * @param {object} [snomedCfg] - the tx module's "snomed" block: how SNOMED CT cache files are
-   *   loaded (see tx/sct/load-config.js)
+   * @param {object} [packageCfg] - where npm: sources and the endpoints' core packages come from:
+   *   {servers} - the tx module's "packageServers", in order (default packages2.fhir.org); and
+   *   {timeout} - its "packageServerTimeout", in seconds (default: no limit)
    */
-  constructor(configFile, vsacCfg, log, stats, snomedCfg = undefined) {
+  constructor(configFile, vsacCfg, log, stats, packageCfg = {}) {
     this.configFile = configFile;
     this.vsacCfg = vsacCfg;
     this.log = log;
     this.stats = stats;
-    this.snomedLoad = new SnomedLoadConfig(snomedCfg, (msg) => (this.log ? this.log.warn(msg) : console.warn(msg)));
 
     // Only synchronous initialization here
     this.codeSystemFactories = new Map();
@@ -273,9 +268,41 @@ class Library {
     this.ignored = new Set();
 
     // Create package manager for FHIR packages
-    const packageServers = ['https://packages2.fhir.org/packages'];
     this.cacheFolder = folders.subDir('terminology-cache');  // <-- CHANGE
-    this.packageManager = new PackageManager(packageServers, this.cacheFolder);
+    this.packageManager = new PackageManager(Library.packageServersFrom(packageCfg.servers), this.cacheFolder,
+      { lookupTimeoutMs: Library.packageServerTimeoutFrom(packageCfg.timeout) });
+  }
+
+  /**
+   * The tx module's packageServerTimeout, in ms
+   * @param {number|undefined} timeout - seconds
+   * @returns {number|undefined} undefined: no limit
+   */
+  static packageServerTimeoutFrom(timeout) {
+    if (timeout === undefined || timeout === null) {
+      return undefined;
+    }
+    if (typeof timeout !== 'number' || !(timeout > 0)) {
+      throw new Error(`modules.tx.packageServerTimeout must be a number of seconds above 0, not '${timeout}'`);
+    }
+    return timeout * 1000;
+  }
+
+  /**
+   * The package servers to use: the tx module's packageServers, or packages2.fhir.org if it
+   * isn't set
+   * @param {string[]|undefined} packageServers
+   * @returns {string[]}
+   */
+  static packageServersFrom(packageServers) {
+    if (packageServers === undefined || packageServers === null) {
+      return DEFAULT_PACKAGE_SERVERS;
+    }
+    if (!Array.isArray(packageServers) || packageServers.length === 0 ||
+      packageServers.some(s => typeof s !== 'string' || !(s.startsWith('http://') || s.startsWith('https://')))) {
+      throw new Error('modules.tx.packageServers must be a list of one or more http:// or https:// urls');
+    }
+    return packageServers;
   }
 
   #logSystemHeader() {
@@ -360,7 +387,6 @@ class Library {
         throw error;
       }
     }
-    this.snomedLoad.checkUnused();
     this.log.info('Loading Packages');
     this.#logPackagesHeader();
 
@@ -480,13 +506,6 @@ class Library {
         await this.loadUcum(details, isDefault, mode);
         break;
 
-      case 'loinc':
-        await this.loadLoinc(details, isDefault, mode);
-        break;
-
-      case 'rxnorm':
-        await this.loadRxnorm(details, isDefault, mode);
-        break;
 
       case 'ndc':
         await this.loadNdc(details, isDefault, mode);
@@ -494,10 +513,6 @@ class Library {
 
       case 'unii':
         await this.loadUnii(details, isDefault, mode);
-        break;
-
-      case 'snomed':
-        await this.loadSnomed(details, isDefault, mode);
         break;
 
       case 'cpt':
@@ -512,10 +527,20 @@ class Library {
         await this.loadIcd11(details, isDefault, mode);
         break;
 
+      case 'sqlite-v2':
       case 'snomed-v2':
       case 'loinc-v2':
       case 'rxnorm-v2':
+      case 'ndc-v2':
+      case 'unii-v2':
+      case 'cpt-v2':
         await this.loadSqliteV2(type, details, isDefault, mode);
+        break;
+
+      case 'snomed':
+      case 'loinc':
+      case 'rxnorm':
+        await this.loadSqliteV2(SQLITE_V2_ALIASES[type], details, isDefault, mode);
         break;
 
       case 'npm':
@@ -726,6 +751,33 @@ class Library {
     return sets;
   }
 
+  /**
+   * The mappings module's code systems (tx/mappings/mappings-source.js), if this tx endpoint is
+   * the module's txServer: they take precedence over those from anywhere else, on that tx
+   * endpoint only, in the id space 'mappings'
+   * @param {string} txPath - the tx endpoint's path (/tx/r5)
+   * @returns {Object|null} the provider set, made once
+   */
+  mappingsSetFor(txPath) {
+    const cfg = this.mappingsConfig;
+    const txServer = cfg && typeof cfg.txServer === 'string' ? cfg.txServer.trim() : '';
+    if (!txServer.startsWith('/') || restPathKey(txServer) !== restPathKey(txPath) || !cfg.database) {
+      return null;
+    }
+    if (!this.mappingsProviderSet) {
+      const { mappingsProviders, SPACE_ID } = require('./mappings/mappings-source');
+      const set = mappingsProviders(cfg, { log: this.log, db: this.mappingsDatabase });
+      let spaceId = SPACE_ID;
+      while (this.#givenPrefixes.has(spaceId)) {
+        spaceId += '.mappings';
+      }
+      set.codeSystems.assignIds(spaceId);
+      this.mappingsProviderSet = set;
+      this.log.info(`${txPath} publishes the mappings module's code systems (its txServer), as ${spaceId}-*`);
+    }
+    return this.mappingsProviderSet;
+  }
+
   async loadInternal(details, isDefault, mode) {
     if (isDefault) {
       throw new Error("Default is not supported for internal code system providers");
@@ -828,29 +880,6 @@ class Library {
     this.registerProvider(source, ucum, isDefault);
   }
 
-  async loadLoinc(details, isDefault, mode) {
-    const loincFN = await this.getOrDownloadFile(details);
-    if (mode === "fetch" || mode === "npm") {
-      return;
-    }
-
-    const loinc = new LoincServicesFactory(this.i18n, loincFN, { readOnly: this.terminologyDatabasesReadOnly, connections: this.loincConnections });
-    await loinc.load();
-    this.registerProvider(loincFN, loinc, isDefault);
-    this.#syndicateBinary('loinc', loincFN, loinc);
-  }
-
-  async loadRxnorm(details, isDefault, mode) {
-    const rxNormFN = await this.getOrDownloadFile(details);
-    if (mode === "fetch" || mode === "npm") {
-      return;
-    }
-    const rxn = new RxNormServicesFactory(this.i18n, rxNormFN, { readOnly: this.terminologyDatabasesReadOnly });
-    await rxn.load();
-    this.registerProvider(rxNormFN, rxn, isDefault);
-    this.#syndicateBinary('rxnorm', rxNormFN, rxn);
-  }
-
   async loadNdc(details, isDefault, mode) {
     const ndcFN = await this.getOrDownloadFile(details);
     if (mode === "fetch" || mode === "npm") {
@@ -871,27 +900,6 @@ class Library {
     await unii.load();
     this.registerProvider(uniFN, unii, isDefault);
     this.#syndicateBinary('unii', uniFN, unii);
-  }
-
-  async loadSnomed(details, isDefault, mode) {
-    const sctFN = await this.getOrDownloadFile(details);
-    if (mode === "fetch" || mode === "npm") {
-      return;
-    }
-    const loadMode = this.snomedLoad.modeFor(sctFN, SnomedFileReader.versionUri(sctFN));
-    const sct = new SnomedServicesFactory(this.i18n, sctFN, loadMode, this.log);
-    await sct.load();
-    if (loadMode !== 'read') {
-      // if it could not be mapped, mapFile has already said why, through this.log
-      this.log.info(`SNOMED CT ${path.basename(sctFN)}: load ${loadMode}, ` +
-        (sct.mapped ? 'memory-mapped' : 'not mapped, read into memory'));
-    }
-    if (sct.mapped && !memoryGuard._state.excludeFileBacked) {
-      memoryGuard.measureExcludingFileBacked();
-      this.log.info(`SNOMED CT cache files are memory-mapped. ${memoryGuard.describe()}`);
-    }
-    this.registerProvider(sctFN, sct, isDefault);
-    this.#syndicateBinary('snomed', sctFN, sct);
   }
 
   async loadCpt(details, isDefault, mode) {
@@ -1047,7 +1055,9 @@ class Library {
         const json = await contentLoader.loadFile(resource, contentLoader.fhirVersion());
         // narrative is shown as-is in a page, so it must not carry script (see narrative-check.js)
         assertNoActiveContent(json);
-        cs = new CodeSystem(json);
+        // R3 code systems are converted (codesystem-subsumes becomes a child property); the others
+        // are read as they are
+        cs = new CodeSystem(json, VersionUtilities.isR3Ver(contentLoader.fhirVersion()) ? contentLoader.fhirVersion() : undefined);
       } catch (e) {
         // one unacceptable resource (e.g. contained resources the server doesn't support)
         // must not stop the rest of the package loading
@@ -1125,8 +1135,9 @@ class Library {
   }
 
   /**
-   * A SNOMED CT, LOINC or RxNorm file in the sqlite-v2 format (tx/sqlite-v2; source syntax
-   * `snomed-v2:<file>`, `loinc-v2:<file>`, `rxnorm-v2:<file>`, with `!` as for the other types).
+   * A file in the sqlite-v2 format (tx/sqlite-v2; source syntax `sqlite-v2:<file>` for a file of
+   * any code system, or `snomed-v2:`, `loinc-v2:`, `rxnorm-v2:`, `ndc-v2:`, `unii-v2:`, `cpt-v2:`,
+   * which also check the system the file holds; with `!` as for the other types).
    * Opt-in: the engine (and its roaring dependency) is required only when a library names such a
    * file. The file is opened read-only, so tx-workers in a cluster load the same line as the master.
    */
@@ -1136,10 +1147,36 @@ class Library {
       return;
     }
     const { loadSqliteV2Factory } = require('./sqlite-v2');
-    const factory = await loadSqliteV2Factory(this.i18n, fn);
+    let factory;
+    try {
+      factory = await loadSqliteV2Factory(this.i18n, fn);
+    } catch (e) {
+      // not a terminology file at all (not an SQLite database, or one without the format): for
+      // SNOMED CT, LOINC and RxNorm, most likely a classic file left under a source that used to
+      // read it - say so, and how to replace it
+      const hint = isNotV2FileError(e) ? classicFileHint(type) : '';
+      if (hint) {
+        throw new Error(`${type}:${details}: ${fn} is not a sqlite-v2 terminology file (${e.message}). ${hint}`, { cause: e });
+      }
+      throw e;
+    }
     const expected = SQLITE_V2_SYSTEMS[type];
-    if (factory.system() !== expected) {
+    if (expected != null && factory.system() !== expected) {
       throw new Error(`${type}:${details}: the file holds ${factory.system()}, not ${expected}`);
+    }
+    // the file is read through a memory map (tx/sqlite-v2/settings.js mmapMB), so RSS counts every
+    // mapped page that has been read - pages the kernel drops and re-reads as it needs to. Measure
+    // memory without them, or the memory guard refuses requests on a server that is fine
+    if (require('./sqlite-v2/settings').settings.mmapMB > 0 && !memoryGuard._state.excludeFileBacked) {
+      memoryGuard.measureExcludingFileBacked();
+      if (this.log) {
+        this.log.info(`sqlite-v2 terminology files are memory-mapped. ${memoryGuard.describe()}`);
+      }
+    }
+    for (const warning of factory.loadWarnings || []) {
+      if (this.log) {
+        this.log.warn(`${type}:${details}: ${warning}`);
+      }
     }
     this.registerProvider(fn, factory, isDefault);
     this.#syndicateBinary(type, fn, factory);
@@ -1402,7 +1439,9 @@ class Library {
         const json = await contentLoader.loadFile(entry, contentLoader.fhirVersion());
         // narrative is shown as-is in a page, so it must not carry script (see narrative-check.js)
         assertNoActiveContent(json);
-        cs = new CodeSystem(json);
+        // R3 code systems are converted (codesystem-subsumes becomes a child property); the others
+        // are read as they are
+        cs = new CodeSystem(json, VersionUtilities.isR3Ver(contentLoader.fhirVersion()) ? contentLoader.fhirVersion() : undefined);
       } catch (e) {
         // one unacceptable resource must not stop the rest of the package loading
         this.log.warn(`Package ${contentLoader.pid()}: skipping CodeSystem ${entry.id || entry.filename || ''}: ${e.message}`);
@@ -1512,9 +1551,10 @@ class Library {
       const request = protocol.get(url, (response) => {
         // Handle redirects
         if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
-          return this.downloadFile(response.headers.location, filePath)
+          this.downloadFile(response.headers.location, filePath)
             .then(resolve)
             .catch(reject);
+          return;
         }
 
         // Check for successful response
@@ -1599,7 +1639,10 @@ class Library {
 
     // the rest endpoints whose txServer this endpoint is: their terminology, here only
     const rest = path ? this.restSetsFor(path) : [];
-    provider.codeSystemProviders = rest.length ? [...this.codeSystemProviders, ...rest.map(r => r.codeSystems)] : this.codeSystemProviders;
+    // and the mappings module's, if this is its txServer
+    const mappings = path ? this.mappingsSetFor(path) : null;
+    const extra = [...rest.map(r => r.codeSystems), ...(mappings ? [mappings.codeSystems] : [])];
+    provider.codeSystemProviders = extra.length ? [...this.codeSystemProviders, ...extra] : this.codeSystemProviders;
     provider.context = context;
     for (const cp of provider.codeSystemProviders) {
       const csList = await cp.listCodeSystems(fhirVersion, context);
@@ -1632,11 +1675,20 @@ class Library {
     provider.conceptMapProviders.push(...conceptMapProviders.filter(p => !first(p)));
     await provider.applyTHOPrecedence();
 
-    // bind UCUM common value set
-    let ucum = provider.codeSystemFactories.get("http://unitsofmeasure.org");
+    // bind UCUM common value set. The library's UCUM factories are shared by every endpoint, and
+    // each endpoint has its own ucum-common (R4's and R5's differ), so the endpoint gets its own
+    // copy of each factory to hold its common units - the shared one is never changed
     let vs = await provider.findValueSet(null, "http://hl7.org/fhir/ValueSet/ucum-common", null);
-    if (ucum && vs) {
-      ucum.processCommonUnits(vs);
+    if (vs) {
+      const copies = new Map();
+      for (const [key, factory] of provider.codeSystemFactories) {
+        if (factory instanceof UcumCodeSystemFactory) {
+          if (!copies.has(factory)) {
+            copies.set(factory, factory.cloneWithCommonUnits(vs));
+          }
+          provider.codeSystemFactories.set(key, copies.get(factory));
+        }
+      }
     }
     return provider;
   }
@@ -1703,6 +1755,9 @@ class Library {
       for (const p of [set.codeSystems, set.valueSets, set.conceptMaps]) {
         p.close();
       }
+    }
+    if (this.mappingsProviderSet) {
+      void this.mappingsProviderSet.codeSystems.close();
     }
   }
 

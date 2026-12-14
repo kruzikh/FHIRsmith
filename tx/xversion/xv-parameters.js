@@ -1,5 +1,5 @@
 const {VersionUtilities} = require("../../library/fhir/version-utilities");
-const { mapShared } = require("./xv-shared");
+const { drain, mapShared } = require("./xv-shared");
 
 /**
  * Converts input Parameters to R5 format (modifies input object for performance)
@@ -10,18 +10,19 @@ const { mapShared } = require("./xv-shared");
  */
 
 function parametersToR5(jsonObj, sourceVersion) {
+  return drain(parametersToR5G(jsonObj, sourceVersion));
+}
+
+/** parametersToR5, as a generator (see convertResourceToR5G) @private */
+function* parametersToR5G(jsonObj, sourceVersion) {
   if (VersionUtilities.isR5Ver(sourceVersion)) {
-    if (jsonObj.parameter && jsonObj.parameter.find(p => p.name == 'match')) {
-      return convertResourceWithinR5(JSON.parse(JSON.stringify(jsonObj)));
-    } else {
-      return jsonObj; // No conversion needed
-    }
+    return jsonObj; // No conversion needed
   }
 
-  const {convertResourceToR5} = require("./xv-resource");
+  const {convertResourceToR5G} = require("./xv-resource");
   for (let p of jsonObj.parameter || []) {
     if (p.resource) {
-      p.resource = convertResourceToR5(p.resource, sourceVersion);
+      p.resource = yield* convertResourceToR5G(p.resource, sourceVersion);
     }
   }
   return jsonObj;
@@ -39,7 +40,25 @@ function parametersToR5(jsonObj, sourceVersion) {
  */
 function parametersFromR5(r5Obj, targetVersion) {
   if (VersionUtilities.isR5Ver(targetVersion)) {
-    return r5Obj; // No conversion needed
+    if (!Array.isArray(r5Obj.parameter)) {
+      return r5Obj;
+    }
+    const { convertResourceFromR5 } = require("./xv-resource");
+    const parameter = mapShared(r5Obj.parameter, p => {
+      let copy = p;
+      if (p.resource) {
+        const resource = convertResourceFromR5(p.resource, targetVersion);
+        if (resource !== p.resource) {
+          copy = { ...copy, resource };
+        }
+      }
+      // Strip legacy R4 'equivalence' parts from $translate match entries on R5 responses
+      if (p.name === 'match' && Array.isArray(p.part) && p.part.some(pp => pp.name === 'equivalence')) {
+        copy = { ...copy, part: p.part.filter(pp => pp.name !== 'equivalence') };
+      }
+      return copy;
+    });
+    return parameter === r5Obj.parameter ? r5Obj : { ...r5Obj, parameter };
   }
   let convert;
   if (VersionUtilities.isR4Ver(targetVersion)) {
@@ -85,33 +104,21 @@ function parameterR5ToR3(p, topLevel) {
       copy = { ...copy, resource };
     }
   }
+  if (topLevel && p.name == 'match' && p.part) {
+    // R3's $translate match has the same shape as R4's
+    copy = { ...copy, part: matchPartsFor4(p.part) };
+  }
   if (p.valueCanonical) {
     copy = { ...copy, valueUri: p.valueCanonical };
     delete copy.valueCanonical;
   }
-  if (Array.isArray(p.part)) {
-    const part = mapShared(p.part, pp => parameterR5ToR3(pp, false));
+  if (Array.isArray(copy.part)) {
+    const part = mapShared(copy.part, pp => parameterR5ToR3(pp, false));
     if (part !== p.part) {
       copy = { ...copy, part };
     }
   }
   return copy;
-}
-
-function convertResourceWithinR5(r5Obj) {
-  for (let p of r5Obj.parameter || []) {
-    if (p.name == 'match') {
-      fixMatchParameterfor5(p);
-    }
-  }
-  return r5Obj;
-
-}
-
-function fixMatchParameterfor5(p) {
-  if (p.part) {
-    p.part = p.part.filter(pp => pp.name !== 'equivalence');
-  }
 }
 
 // The parts of a $translate match, for R4: a new array (the parts themselves are not changed)
@@ -149,7 +156,33 @@ function matchPartsFor4(parts) {
       out.push(pp);
     }
   }
-  return out.filter(pp => pp.name !== 'relationship');
+  return out.filter(pp => pp.name !== 'relationship').map(pp => pp.name === 'product' ? productFor4(pp) : pp);
 }
 
-module.exports = { parametersToR5, parametersFromR5 };
+/**
+ * A match.product, for R4 (and R3): R5's attribute and value[x] are R4's element and concept (a
+ * Coding). As the Java convertors do, a value that isn't a Coding is the code; a value with no
+ * code at all (a Quantity) has no concept. A new part (the part given is not changed).
+ */
+function productFor4(product) {
+  const part = [];
+  for (const pp of product.part || []) {
+    if (pp.name === 'attribute') {
+      part.push({ name: 'element', valueUri: pp.valueUri ?? pp.valueCanonical ?? pp.valueString });
+    } else if (pp.name === 'value') {
+      if (pp.valueCoding) {
+        part.push({ name: 'concept', valueCoding: pp.valueCoding });
+      } else {
+        const v = pp.valueCode ?? pp.valueString ?? pp.valueBoolean ?? pp.valueInteger;
+        if (v !== undefined) {
+          part.push({ name: 'concept', valueCoding: { code: String(v) } });
+        }
+      }
+    } else {
+      part.push(pp);
+    }
+  }
+  return { ...product, part };
+}
+
+module.exports = { parametersToR5, parametersToR5G, parametersFromR5 };

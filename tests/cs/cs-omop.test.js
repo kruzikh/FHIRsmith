@@ -58,33 +58,18 @@ describe('OMOP Provider', () => {
   }
 
   async function getSampleConcepts() {
-    return new Promise((resolve, reject) => {
-      const sql = 'SELECT concept_id FROM Concepts LIMIT 10';
-      provider.db.all(sql, (err, rows) => {
-        if (err) reject(err);
-        else resolve(rows.map(row => row.concept_id.toString()));
-      });
-    });
+    const rows = await provider.db.all('SELECT concept_id FROM Concepts LIMIT 10');
+    return rows.map(row => row.concept_id.toString());
   }
 
   async function getSampleDomains() {
-    return new Promise((resolve, reject) => {
-      const sql = 'SELECT DISTINCT domain_id FROM Domains LIMIT 5';
-      provider.db.all(sql, (err, rows) => {
-        if (err) reject(err);
-        else resolve(rows.map(row => row.domain_id));
-      });
-    });
+    const rows = await provider.db.all('SELECT DISTINCT domain_id FROM Domains LIMIT 5');
+    return rows.map(row => row.domain_id);
   }
 
   async function getSampleVocabularies() {
-    return new Promise((resolve, reject) => {
-      const sql = 'SELECT DISTINCT vocabulary_id FROM Vocabularies LIMIT 5';
-      provider.db.all(sql, (err, rows) => {
-        if (err) reject(err);
-        else resolve(rows.map(row => row.vocabulary_id));
-      });
-    });
+    const rows = await provider.db.all('SELECT DISTINCT vocabulary_id FROM Vocabularies LIMIT 5');
+    return rows.map(row => row.vocabulary_id);
   }
 
   describe('Factory and Basic Setup', () => {
@@ -199,12 +184,18 @@ describe('OMOP Provider', () => {
       }
     });
 
-    test('should return false for inactive/deprecated concepts', async () => {
-      if (testData.sampleConcepts.length > 0) {
-        const result = await provider.locate(testData.sampleConcepts[0]);
-        expect(await provider.isInactive(result.context)).toBe(false);
-        expect(await provider.isDeprecated(result.context)).toBe(false);
-      }
+    // in the fixture: 3000483 is valid, 40485492 has invalid_reason D, 44790758 has U
+    test.each([
+      ['3000483', false],
+      ['40485492', true],
+      ['44790758', true]
+    ])('%s: inactive is %s (invalid_reason D or U, #475)', async (code, inactive) => {
+      const result = await provider.locate(code);
+      expect(result.context).not.toBeNull();
+      expect(await provider.isInactive(result.context)).toBe(inactive);
+      expect(await provider.isInactive(code)).toBe(inactive);
+      expect(await provider.getStatus(result.context)).toBe(inactive ? 'inactive' : 'active');
+      expect(await provider.isDeprecated(result.context)).toBe(false);
     });
 
     test('should return empty definition', async () => {
@@ -263,6 +254,24 @@ describe('OMOP Provider', () => {
         // which properties a concept has varies; this checks only that the lookup succeeds
         await provider.extendLookup(conceptId, extendedProps, paramSet);
       }
+    });
+
+    test('the valid dates are dateTimes: a $lookup or expansion property value can\'t be a date (A6)', async () => {
+      let found = 0;
+      for (const conceptId of testData.sampleConcepts) {
+        const paramSet = [];
+        await provider.extendLookup(conceptId, ['valid-start-date', 'valid-end-date'], paramSet);
+        for (const p of paramSet.filter(p => p.name === 'property')) {
+          const code = p.part.find(part => part.name === 'code').valueCode;
+          if (code === 'valid-start-date' || code === 'valid-end-date') {
+            const value = p.part.find(part => part.name === 'value');
+            expect(value.valueDate).toBeUndefined();
+            expect(value.valueDateTime).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+            found++;
+          }
+        }
+      }
+      expect(found).toBeGreaterThan(0);
     });
 
     test('should include relationships when available', async () => {

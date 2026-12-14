@@ -137,12 +137,13 @@ describe('valueSetFromR5', () => {
     expect(r4.expansion.contains[1].designation[0].extension[0].url).toBe(VS_ADDITIONAL_USE_EXT);
   });
 
-  test('R3: operators R3 does not have also go into the extension', () => {
+  test('R3: operators R3 does not have go into the extension; generalizes, which it has, stays', () => {
+    // STU3's filter-operator has the same nine operators as R4's, generalizes and exists included
     const vs = valueSet();
-    vs.compose.include[0].filter.push({ property: 'concept', op: 'generalizes', value: 'a' }, { property: 'concept', op: 'is-a', value: 'a' });
+    vs.compose.include[0].filter.push({ property: 'concept', op: 'generalizes', value: 'a' }, { property: 'concept', op: 'descendent-leaf', value: 'a' }, { property: 'concept', op: 'is-a', value: 'a' });
     const r3 = valueSetFromR5(deepFreeze(vs), '3.0.2');
-    expect(r3.compose.include[0].filter.map(f => f.op ?? f._op.extension[0].valueCode)).toEqual(['child-of', 'generalizes', 'is-a']);
-    expect(r3.compose.include[0].filter.map(f => f.op === undefined)).toEqual([true, true, false]);
+    expect(r3.compose.include[0].filter.map(f => f.op ?? f._op.extension[0].valueCode)).toEqual(['child-of', 'generalizes', 'descendent-leaf', 'is-a']);
+    expect(r3.compose.include[0].filter.map(f => f.op === undefined)).toEqual([true, false, true, false]);
   });
 
   test('what has nothing to convert is shared with the original', () => {
@@ -207,7 +208,8 @@ describe('conceptMapFromR5', () => {
 
   test('converting the same map again gives the same groups (so their XML can come from the cache)', () => {
     const cm = deepFreeze(conceptMap());
-    expect(conceptMapFromR5(cm, '4.0.1').group).toBe(conceptMapFromR5(cm, '3.0.2').group);
+    expect(conceptMapFromR5(cm, '4.0.1').group).toBe(conceptMapFromR5(cm, '4.0.1').group);
+    expect(conceptMapFromR5(cm, '3.0.2').group).toBe(conceptMapFromR5(cm, '3.0.2').group);
   });
 });
 
@@ -240,7 +242,10 @@ describe('parametersFromR5', () => {
     const r3 = parametersFromR5(deepFreeze(translateParameters()), '3.0.2');
     const om = r3.parameter[1].part.find(p => p.name === 'originMap');
     expect(om).toEqual({ name: 'originMap', valueUri: 'http://example.org/cm' });
-    expect(r3.parameter[1].part.find(p => p.name === 'relationship')).toBeDefined();
+    // R3's match has the same shape as R4's: equivalence and source, not relationship (A4)
+    expect(r3.parameter[1].part.find(p => p.name === 'relationship')).toBeUndefined();
+    expect(r3.parameter[1].part.find(p => p.name === 'equivalence')).toBeDefined();
+    expect(r3.parameter[1].part.find(p => p.name === 'source')).toEqual({ name: 'source', valueUri: 'http://example.org/cm' });
   });
 
   test('parameters with nothing to convert are shared with the original', () => {

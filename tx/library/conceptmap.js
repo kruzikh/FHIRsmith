@@ -1,4 +1,5 @@
 const {CanonicalResource} = require("./canonical-resource");
+const {InvalidError} = require("./errors");
 const {VersionUtilities} = require("../../library/fhir/version-utilities");
 const {conceptMapToR5, conceptMapFromR5} = require("../xversion/xv-conceptmap");
 
@@ -6,6 +7,25 @@ const {conceptMapToR5, conceptMapFromR5} = require("../xversion/xv-conceptmap");
  * Represents a FHIR ConceptMap resource with version conversion support
  * @class
  */
+// The Java version convertors put an R4 equivalence that R5's relationship can't say (equal,
+// subsumes, inexact...) on the R5 target as this modifier extension. It's the one modifier
+// extension the tx module understands: $translate reports it as the equivalence
+const EXT_OLD_CONCEPTMAP_EQUIVALENCE = 'http://hl7.org/fhir/1.0/StructureDefinition/extension-ConceptMap.element.target.equivalence';
+
+/**
+ * A target's R4 equivalence: target.equivalence (an R4 map - the internal form keeps it), or the
+ * Java convertors' modifier extension (an R5 map converted from R4)
+ * @param {Object} target - ConceptMap.group.element.target
+ * @returns {string|undefined}
+ */
+function equivalenceOf(target) {
+  if (target.equivalence) {
+    return target.equivalence;
+  }
+  const ext = (target.modifierExtension || []).find(e => e.url === EXT_OLD_CONCEPTMAP_EQUIVALENCE);
+  return ext ? (ext.valueCode ?? ext.valueString) : undefined;
+}
+
 class ConceptMap extends CanonicalResource {
 
 
@@ -72,7 +92,7 @@ class ConceptMap extends CanonicalResource {
    * @returns {string} FHIR version ('R3', 'R4', or 'R5')
    */
   getFHIRVersion() {
-    return this.version;
+    return this.fhirVersion;
   }
 
   /**
@@ -81,52 +101,52 @@ class ConceptMap extends CanonicalResource {
    */
   validate() {
     if (!this.jsonObj || typeof this.jsonObj !== 'object') {
-      throw new Error('Invalid ConceptMap: expected object');
+      throw new InvalidError('Invalid ConceptMap: expected object');
     }
 
     if (this.jsonObj.resourceType !== 'ConceptMap') {
-      throw new Error(`Invalid ConceptMap: resourceType must be "ConceptMap", got "${this.jsonObj.resourceType}"`);
+      throw new InvalidError(`Invalid ConceptMap: resourceType must be "ConceptMap", got "${this.jsonObj.resourceType}"`);
     }
 
     if (!this.jsonObj.url || typeof this.jsonObj.url !== 'string') {
-      throw new Error('Invalid ConceptMap: url is required and must be a string');
+      throw new InvalidError('Invalid ConceptMap: url is required and must be a string');
     }
 
     if (this.jsonObj.name && typeof this.jsonObj.name !== 'string') {
-      throw new Error('Invalid ConceptMap: name must be a string if present');
+      throw new InvalidError('Invalid ConceptMap: name must be a string if present');
     }
 
     if (!this.jsonObj.status || typeof this.jsonObj.status !== 'string') {
-      throw new Error('Invalid ConceptMap: status is required and must be a string');
+      throw new InvalidError('Invalid ConceptMap: status is required and must be a string');
     }
 
     const validStatuses = ['draft', 'active', 'retired', 'unknown'];
     if (!validStatuses.includes(this.jsonObj.status)) {
-      throw new Error(`Invalid ConceptMap: status must be one of ${validStatuses.join(', ')}, got "${this.jsonObj.status}"`);
+      throw new InvalidError(`Invalid ConceptMap: status must be one of ${validStatuses.join(', ')}, got "${this.jsonObj.status}"`);
     }
 
     // Validate identifier - should be array in R5 after conversion
     if (this.jsonObj.identifier && !Array.isArray(this.jsonObj.identifier)) {
-      throw new Error('Invalid ConceptMap: identifier should be an array (converted from R3/R4 format)');
+      throw new InvalidError('Invalid ConceptMap: identifier should be an array (converted from R3/R4 format)');
     }
 
     // Validate group structure if present
     if (this.jsonObj.group && !Array.isArray(this.jsonObj.group)) {
-      throw new Error('Invalid ConceptMap: group must be an array if present');
+      throw new InvalidError('Invalid ConceptMap: group must be an array if present');
     }
 
     // Validate group elements
     if (this.jsonObj.group) {
       this.jsonObj.group.forEach((group, groupIndex) => {
         if (group.element && !Array.isArray(group.element)) {
-          throw new Error(`Invalid ConceptMap: group[${groupIndex}].element must be an array if present`);
+          throw new InvalidError(`Invalid ConceptMap: group[${groupIndex}].element must be an array if present`);
         }
 
         if (group.element) {
           group.element.forEach((element, elementIndex) => {
 
             if (element.target && !Array.isArray(element.target)) {
-              throw new Error(`Invalid ConceptMap: group[${groupIndex}].element[${elementIndex}].target must be an array if present`);
+              throw new InvalidError(`Invalid ConceptMap: group[${groupIndex}].element[${elementIndex}].target must be an array if present`);
             }
           });
         }
@@ -344,7 +364,7 @@ class ConceptMap extends CanonicalResource {
                 system: system,
                 code: target.code,
                 display: target.display,
-                equivalence: target.equivalence,
+                equivalence: equivalenceOf(target),
                 relationship: target.relationship
               });
             });
@@ -372,7 +392,7 @@ class ConceptMap extends CanonicalResource {
               targetSystem: group.target,
               targetCode: target.code,
               targetDisplay: target.display,
-              equivalence: target.equivalence,
+              equivalence: equivalenceOf(target),
               relationship: target.relationship,
               comment: target.comment
             });
@@ -460,9 +480,9 @@ class ConceptMap extends CanonicalResource {
       name: this.jsonObj.name,
       title: this.jsonObj.title,
       status: this.jsonObj.status,
-      fhirVersion: this.version,
-      sourceScope: this.getSourceScope(),
-      targetScope: this.getTargetScope(),
+      fhirVersion: this.fhirVersion,
+      sourceScope: this.jsonObj.sourceScope,
+      targetScope: this.jsonObj.targetScope,
       groupCount: groups.length,
       sourceSystems: this.getSourceSystems(),
       targetSystems: this.getTargetSystems(),
@@ -488,4 +508,4 @@ class ConceptMap extends CanonicalResource {
 }
 
 
-module.exports = { ConceptMap };
+module.exports = { ConceptMap, equivalenceOf, EXT_OLD_CONCEPTMAP_EQUIVALENCE };

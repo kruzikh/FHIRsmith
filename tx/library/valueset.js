@@ -1,4 +1,5 @@
 const {CanonicalResource} = require("./canonical-resource");
+const {InvalidError} = require("./errors");
 const {valueSetToR5, valueSetFromR5} = require("../xversion/xv-valueset");
 const {countNested} = require("./nesting-limit");
 
@@ -129,62 +130,54 @@ class ValueSet extends CanonicalResource {
   }
 
   /**
-   * Gets the FHIR version this ValueSet was loaded from
-   * @returns {string} FHIR version ('R3', 'R4', or 'R5')
-   */
-  getFHIRVersion() {
-    return this.version;
-  }
-
-  /**
    * Validates that this is a proper ValueSet resource
    * @throws {Error} If validation fails
    */
   validate() {
     if (!this.jsonObj || typeof this.jsonObj !== 'object') {
-      throw new Error('Invalid ValueSet: expected object');
+      throw new InvalidError('Invalid ValueSet: expected object');
     }
 
     if (this.jsonObj.resourceType !== 'ValueSet') {
-      throw new Error(`Invalid ValueSet: resourceType must be "ValueSet", got "${this.jsonObj.resourceType}"`);
+      throw new InvalidError(`Invalid ValueSet: resourceType must be "ValueSet", got "${this.jsonObj.resourceType}"`);
     }
 
     if (this.jsonObj.url && typeof this.jsonObj.url !== 'string') {
-      throw new Error('Invalid ValueSet: url must be a string if present');
+      throw new InvalidError('Invalid ValueSet: url must be a string if present');
     }
 
     if (this.jsonObj.name && typeof this.jsonObj.name !== 'string') {
-      throw new Error('Invalid ValueSet: name must be a string if present');
+      throw new InvalidError('Invalid ValueSet: name must be a string if present');
     }
 
     if (this.jsonObj.status && typeof this.jsonObj.status !== 'string') {
-      throw new Error('Invalid ValueSet: status must be a string if present');
+      throw new InvalidError('Invalid ValueSet: status must be a string if present');
     }
 
     const validStatuses = ['draft', 'active', 'retired', 'unknown'];
     if (this.jsonObj.status && !validStatuses.includes(this.jsonObj.status)) {
-      throw new Error(`Invalid ValueSet: status must be one of ${validStatuses.join(', ')}, got "${this.jsonObj.status}"`);
+      throw new InvalidError(`Invalid ValueSet: status must be one of ${validStatuses.join(', ')}, got "${this.jsonObj.status}"`);
     }
 
     // Validate identifier - should always be array (no conversion needed for ValueSet)
     if (this.jsonObj.identifier && !Array.isArray(this.jsonObj.identifier)) {
-      throw new Error('Invalid ValueSet: identifier should be an array');
+      throw new InvalidError('Invalid ValueSet: identifier should be an array');
     }
 
     // Validate compose structure if present
     if (this.jsonObj.compose) {
       if (this.jsonObj.compose.include && !Array.isArray(this.jsonObj.compose.include)) {
-        throw new Error('Invalid ValueSet: compose.include must be an array if present');
+        throw new InvalidError('Invalid ValueSet: compose.include must be an array if present');
       }
       if (this.jsonObj.compose.exclude && !Array.isArray(this.jsonObj.compose.exclude)) {
-        throw new Error('Invalid ValueSet: compose.exclude must be an array if present');
+        throw new InvalidError('Invalid ValueSet: compose.exclude must be an array if present');
       }
     }
 
     // Validate expansion structure if present
     if (this.jsonObj.expansion) {
       if (this.jsonObj.expansion.contains && !Array.isArray(this.jsonObj.expansion.contains)) {
-        throw new Error('Invalid ValueSet: expansion.contains must be an array if present');
+        throw new InvalidError('Invalid ValueSet: expansion.contains must be an array if present');
       }
       // Bound the nesting before anything walks it recursively - see nesting-limit.js.
       // This has to happen before buildMaps(), which is itself a recursive walker, so
@@ -248,7 +241,13 @@ class ValueSet extends CanonicalResource {
    */
   getCode(system, code, version = null) {
     const key = this._buildCodeKey(system, version, code);
-    return this.codeMap.get(key);
+    const found = this.codeMap.get(key);
+    if (found || version) {
+      return found;
+    }
+    // no version asked for: the code in any version of the system (the map is keyed by the
+    // version each entry has)
+    return this.findContains(system, null, code) || undefined;
   }
 
   /**
@@ -259,8 +258,7 @@ class ValueSet extends CanonicalResource {
    * @returns {boolean} True if the code exists in expansion
    */
   hasCode(system, code, version = null) {
-    const key = this._buildCodeKey(system, version, code);
-    return this.codeMap.has(key);
+    return this.getCode(system, code, version) !== undefined;
   }
 
   /**
@@ -373,7 +371,7 @@ class ValueSet extends CanonicalResource {
       name: this.jsonObj.name,
       title: this.jsonObj.title,
       status: this.jsonObj.status,
-      fhirVersion: this.version,
+      fhirVersion: this.fhirVersion,
       isExpanded: this.isExpanded(),
       expansionTotal: this.getExpansionTotal(),
       codeCount: this.codeMap.size,

@@ -7,8 +7,8 @@
 /**
  * A parsed FHIRPath expression: a port of the Java ExpressionNode
  * (org.hl7.fhir.r5.fhirpath.ExpressionNode), so that the type checking in the Java
- * FHIRPathEngine can be ported over the same tree. The tree is made from fhirpath.js's parser
- * by library/fhir/fhirpath/parser.js; fhirpath.js itself still does the evaluation.
+ * FHIRPathEngine can be ported over the same tree. The tree is made by
+ * library/fhir/fhirpath/parser.js (a port of the Java parser).
  *
  * The shape is the Java one:
  *
@@ -22,11 +22,12 @@
  *    precedence (or a unary) is a Group: "a + b * c" is a, Plus, Group(b, Times, c). Those
  *    groups were not in the text, as in Java (where organisePrecedence makes them)
  *
- * The constants, as Java's Base types: { type: 'string' | 'integer' | 'integer64' | 'decimal' |
- * 'boolean', value: (text) }, { type: 'Quantity', value, unit, system, code, calendar } (as
- * Java: '3 days' is unit 'days', code 'd', and calendar marks it as written that way), and
- * { type: 'constant', value } (Java's FHIRConstant) for the %names ('%resource') and the
- * date / time literals ('@2020-01-01', '@T10:00'), which are worked out when they are used.
+ * The constants, as Java's Base types: { type: 'string' | 'integer' | 'decimal' | 'boolean',
+ * value: (text) }, { type: 'Quantity', value, unit, system, code, calendar } (as Java: '3 days'
+ * is unit 'days', code 'd', and calendar marks it as written that way), and { type: 'constant',
+ * value } (Java's FHIRConstant) for the %names ('%resource') and the date / time literals
+ * ('@2020-01-01', '@T10:00'), as written ('%`vs-x`' keeps its backticks), which are worked out
+ * when they are used.
  * The empty collection ({}) is a Constant node with constant null.
  *
  * @module library/fhir/fhirpath/expression-node
@@ -61,7 +62,7 @@ const FUNCTION_CODES = {
   ConvertsToQuantity: 'convertsToQuantity', ConvertsToDateTime: 'convertsToDateTime',
   ConvertsToDate: 'convertsToDate', ConvertsToTime: 'convertsToTime', ToBoolean: 'toBoolean',
   ToInteger: 'toInteger', ToString: 'toString', ToDecimal: 'toDecimal', ToQuantity: 'toQuantity',
-  ToDateTime: 'toDateTime', ToTime: 'toTime', ConformsTo: 'conformsTo',
+  ToDateTime: 'toDateTime', ToDate: 'toDate', ToTime: 'toTime', ConformsTo: 'conformsTo',
   Round: 'round', Sqrt: 'sqrt', Abs: 'abs', Ceiling: 'ceiling', Exp: 'exp', Floor: 'floor',
   Ln: 'ln', Log: 'log', Power: 'power', Truncate: 'truncate',
   // R3 functions
@@ -95,7 +96,6 @@ function functionFromCode(name) {
 
 /**
  * The name of a function in an expression ('?custom?' for Custom, which has none of its own).
- * (Java's toCode gives 'isTime' for ConvertsToTime; this doesn't follow that.)
  * @param {string} f
  * @returns {string}
  */
@@ -190,6 +190,31 @@ class SourceLocation {
     return new SourceLocation(this.line, this.column);
   }
 
+  newLine() {
+    this.line++;
+    this.column = 1;
+  }
+
+  /** Move past a character (as Java's checkChar: \r\n is one new line); returns whether it was a \r */
+  checkChar(ch, last13) {
+    if (ch === '\r') {
+      this.newLine();
+      return true;
+    } else if (ch === '\n') {
+      if (!last13) {
+        this.newLine();
+      }
+      return false;
+    } else {
+      this.column++;
+      return false;
+    }
+  }
+
+  incColumn(i = 1) {
+    this.column += i;
+  }
+
   toString() {
     return `${this.line}, ${this.column}`;
   }
@@ -263,7 +288,7 @@ class ExpressionNode {
         break;
       case Kind.Function:
         b += this.function === Function.Item ? '[' : writeName(this.name) + '(';
-        b += this.parameters.map(p => p.toString() + (p.direction ? ' ' + p.direction : '')).join(', ');
+        b += this.parameters.map(p => p.toString()).join(', ');
         b += this.function === Function.Item ? ']' : ')';
         break;
       case Kind.Constant:
@@ -434,8 +459,6 @@ function constantToString(c) {
   switch (c.type) {
     case 'string':
       return '\'' + escapeFhirPathString(c.value) + '\'';
-    case 'integer64':
-      return c.value + 'L';
     case 'Quantity': {
       let s = c.value != null ? c.value : '';
       if (c.calendar) {
@@ -447,7 +470,8 @@ function constantToString(c) {
       return s;
     }
     case 'constant':
-      return c.value.startsWith('%') ? '%' + writeName(c.value.substring(1)) : c.value;
+      // as it was written (%`vs-x` keeps its backticks)
+      return c.value;
     default:
       return String(c.value);
   }

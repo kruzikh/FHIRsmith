@@ -12,10 +12,19 @@ const {
  * Comprehensive test suite for VCL (ValueSet Composition Language) Parser
  * Migrated from Java tests to JavaScript/Jest
  */
+// the code system for the expressions here that have none of their own (a code or filter with no system is an error)
+const S = 'http://example.org/fhir/CodeSystem/vcl';
+
 describe('VCL Parser', () => {
+
+  test('A code or filter with no code system, and no default system, is an error', () => {
+    expect(() => parseVCL('A')).toThrow(VCLParseException);
+    expect(() => parseVCL('ancestor=LP185676-6')).toThrow(VCLParseException);
+    expect(parseVCL('A', null, S).compose.include[0].system).toBe(S);
+  });
   
   test('Simple codes with disjunction', () => {
-    const vs = parseVCL('(subscriber;provider)');
+    const vs = parseVCL('(subscriber;provider)', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -91,7 +100,7 @@ describe('VCL Parser', () => {
   });
 
   test('Filter without system', () => {
-    const vs = parseVCL('ancestor=LP185676-6');
+    const vs = parseVCL('ancestor=LP185676-6', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -104,7 +113,7 @@ describe('VCL Parser', () => {
   });
 
   test('Regex filter', () => {
-    const vs = parseVCL('COMPONENT/".*Dichloroethane.*"');
+    const vs = parseVCL('COMPONENT/".*Dichloroethane.*"', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -117,7 +126,7 @@ describe('VCL Parser', () => {
   });
 
   test('Simple equality filter', () => {
-    const vs = parseVCL('COMPONENT=LP15653-6');
+    const vs = parseVCL('COMPONENT=LP15653-6', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -130,7 +139,7 @@ describe('VCL Parser', () => {
   });
 
   test('Simple codes in parentheses with disjunction', () => {
-    const vs = parseVCL('(10007-3;10008-1)');
+    const vs = parseVCL('(10007-3;10008-1)', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -140,7 +149,7 @@ describe('VCL Parser', () => {
   });
 
   test('Descendant-of filter', () => {
-    const vs = parseVCL('concept<<17311000168105');
+    const vs = parseVCL('concept<<17311000168105', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -153,7 +162,7 @@ describe('VCL Parser', () => {
   });
 
   test('IS-A filter', () => {
-    const vs = parseVCL('concept<<17311000168105');
+    const vs = parseVCL('concept<<17311000168105', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -166,7 +175,7 @@ describe('VCL Parser', () => {
   });
 
   test('IS-NOT-A filter', () => {
-    const vs = parseVCL('concept~<<929360061000036106');
+    const vs = parseVCL('concept~<<929360061000036106', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -179,7 +188,7 @@ describe('VCL Parser', () => {
   });
 
   test('Simple single code', () => {
-    const vs = parseVCL('A');
+    const vs = parseVCL('A', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -188,39 +197,32 @@ describe('VCL Parser', () => {
   });
 
   test('Conjunction with comma', () => {
-    const vs = parseVCL('A,B');
+    // , is an intersection (A16): codes that are both A and B - nothing, so B is an implicit value set
+    const vs = parseVCL('A,B', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
-    expect(include.concept.length).toBe(2);
-    expect(include.concept[0].code).toBe('A');
-    expect(include.concept[1].code).toBe('B');
+    expect(include.concept).toEqual([{ code: 'A' }]);
+    expect(include.valueSet).toEqual(['http://fhir.org/VCL?v1=%28http%3A%2F%2Fexample.org%2Ffhir%2FCodeSystem%2Fvcl%29%28B%29']);
   });
 
   test('Disjunction with semicolon', () => {
-    const vs = parseVCL('A;B');
+    // codes in the same (no) system: one include
+    const vs = parseVCL('A;B', null, S);
 
-    expect(vs.compose.include.length).toBe(2);
-    expect(vs.compose.include[0].concept[0].code).toBe('A');
-    expect(vs.compose.include[1].concept[0].code).toBe('B');
+    expect(vs.compose.include.length).toBe(1);
+    expect(vs.compose.include[0].concept).toEqual([{ code: 'A' }, { code: 'B' }]);
   });
 
   test('Wildcard with system', () => {
+    // all of the system: an include with just the system (A16)
     const vs = parseVCL('(http://snomed.info/sct)*');
 
-    expect(vs.compose.include.length).toBe(1);
-    const include = vs.compose.include[0];
-    expect(include.system).toBe('http://snomed.info/sct');
-    expect(include.filter.length).toBe(1);
-
-    const filter = include.filter[0];
-    expect(filter.property).toBe('concept');
-    expect(filter.op).toBe(FilterOperator.EXISTS);
-    expect(filter.value).toBe('true');
+    expect(vs.compose.include).toEqual([{ system: 'http://snomed.info/sct' }]);
   });
 
   test('Multiple status codes', () => {
-    const vs = parseVCL('(in-progress;aborted;completed;entered-in-error)');
+    const vs = parseVCL('(in-progress;aborted;completed;entered-in-error)', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -252,7 +254,7 @@ describe('VCL Parser', () => {
   });
 
   test('Descendant-of with quoted value', () => {
-    const vs = parseVCL('concept<<"_ActNoImmunizationReason"');
+    const vs = parseVCL('concept<<"_ActNoImmunizationReason"', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -265,7 +267,7 @@ describe('VCL Parser', () => {
   });
 
   test('Equality filter with numeric code', () => {
-    const vs = parseVCL('has_ingredient = 1886');
+    const vs = parseVCL('has_ingredient = 1886', null, S);
 
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -279,13 +281,13 @@ describe('VCL Parser', () => {
 
   // Tests for cases that may not be fully supported yet
   test('Complex filter with constraint', () => {
-    const vs = parseVCL('(constraint="<< 30506011000036107 |australian product|: 700000101000036108 |hasTP| = 17311000168105 |PANADOL|",expression="<< 30506011000036107 |australian product|: 700000101000036108 |hasTP| = 17311000168105 |PANADOL|")');
+    const vs = parseVCL('(constraint="<< 30506011000036107 |australian product|: 700000101000036108 |hasTP| = 17311000168105 |PANADOL|",expression="<< 30506011000036107 |australian product|: 700000101000036108 |hasTP| = 17311000168105 |PANADOL|")', null, S);
     expect(vs).not.toBeNull();
     expect(vs.compose.include.length).toBe(1);
   });
 
   test('"Of" operator with code', () => {
-    const vs = parseVCL('panadol.contains');
+    const vs = parseVCL('panadol.contains', null, S);
 
     expect(vs).not.toBeNull();
     expect(vs.compose.include.length).toBe(1);
@@ -300,7 +302,7 @@ describe('VCL Parser', () => {
   });
 
   test('"Of" operator with code list', () => {
-    const vs = parseVCL('{panadol,herons}.contains');
+    const vs = parseVCL('{panadol,herons}.contains', null, S);
 
     expect(vs).not.toBeNull();
     expect(vs.compose.include.length).toBe(1);
@@ -329,7 +331,7 @@ describe('VCL Parser', () => {
   });
 
   test('Multiple filters with commas', () => {
-    const vs = parseVCL('(has_ingredient=1886, has_dose_form=317541)');
+    const vs = parseVCL('(has_ingredient=1886, has_dose_form=317541)', null, S);
     expect(vs).not.toBeNull();
     expect(vs.compose.include.length).toBe(1);
     const include = vs.compose.include[0];
@@ -354,7 +356,7 @@ describe('VCL Parser', () => {
 
     testCases.forEach(code => {
       test(`Parses code: ${code}`, () => {
-        const vs = parseVCL(code);
+        const vs = parseVCL(code, null, S);
         expect(vs).not.toBeNull();
         expect(vs.compose.include.length).toBe(1);
 
@@ -397,6 +399,12 @@ describe('VCL Parser', () => {
       expect(() => parseVCL(null)).toThrow(VCLParseException);
     });
 
+    test('anything but a string fails (a repeated request parameter is an array)', () => {
+      expect(() => parseVCL(['A', 'B'])).toThrow('VCL expression must be a string');
+      expect(() => parseVCL({ length: 1 })).toThrow(VCLParseException);
+      expect(() => new (require('../../vcl/vcl-parser').VCLLexer)(['A'])).toThrow(VCLParseException);
+    });
+
     test('Invalid syntax should fail', () => {
       expect(() => parseVCL('((unclosed')).toThrow(VCLParseException);
       expect(() => parseVCL('A B C')).toThrow(VCLParseException); // No operators between codes
@@ -413,7 +421,8 @@ describe('VCL Parser', () => {
     });
 
     test('validateVCLExpression should return boolean', () => {
-      expect(validateVCLExpression('A')).toBe(true);
+      expect(validateVCLExpression('(http://example.org/fhir/CodeSystem/vcl)A')).toBe(true);
+      expect(validateVCLExpression('A')).toBe(false); // no code system
       expect(validateVCLExpression('((unclosed')).toBe(false);
       expect(validateVCLExpression('')).toBe(false);
     });
@@ -489,15 +498,14 @@ describe('VCL Parser', () => {
 
     test('VCLParserClass should handle simple expressions', () => {
       const { VCLLexer, VCLParserClass } = require('../../vcl/vcl-parser');
-      const lexer = new VCLLexer('A,B');
+      const lexer = new VCLLexer('A;B');
       const tokens = lexer.tokenize();
       const parser = new VCLParserClass(tokens);
+      parser.defaultSystem = S;
       const vs = parser.parse();
-      
+
       expect(vs.compose.include.length).toBe(1);
-      expect(vs.compose.include[0].concept.length).toBe(2);
-      expect(vs.compose.include[0].concept[0].code).toBe('A');
-      expect(vs.compose.include[0].concept[1].code).toBe('B');
+      expect(vs.compose.include[0].concept).toEqual([{ code: 'A' }, { code: 'B' }]);
     });
   });
 });

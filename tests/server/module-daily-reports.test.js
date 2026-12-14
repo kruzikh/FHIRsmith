@@ -4,7 +4,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const sqlite3 = require('sqlite3');
+const { SqliteDatabase } = require('../../library/sql/node-sqlite');
 
 const ServerStats = require('../../stats');
 const { ServerRegistries, ServerRegistry, ServerInformation, ServerVersionInformation } = require('../../registry/model');
@@ -17,6 +17,7 @@ const PublisherModule = require('../../publisher/publisher');
 const TestingModule = require('../../testing/testing');
 const { TestReportStore: TestingStore } = require('../../testing/store');
 const IpsModule = require('../../ips/ips');
+const RestModule = require('../../rest/rest');
 const { IpsStore } = require('../../ips/store');
 
 const HOUR = 60 * 60 * 1000;
@@ -85,21 +86,13 @@ function statsWith(operations, endpoints = {}) {
   return { countsSince: () => ({ total, operations, endpoints, persisted: true }) };
 }
 
-// an in-memory sqlite3 (async API) database with the given schema and rows
-function asyncDb(statements) {
-  return new Promise((resolve, reject) => {
-    const db = new sqlite3.Database(':memory:', (err) => {
-      if (err) {
-        return reject(err);
-      }
-      db.serialize(() => {
-        for (const sql of statements) {
-          db.run(sql);
-        }
-        db.run('SELECT 1', (e) => e ? reject(e) : resolve(db));
-      });
-    });
-  });
+// an in-memory node:sqlite database (library/sql/node-sqlite: what publisher, shl and packages use)
+function nodeDb(statements) {
+  const db = new SqliteDatabase(':memory:');
+  for (const sql of statements) {
+    db.exec(sql);
+  }
+  return db;
 }
 
 const utc = ms => new Date(ms).toISOString().replace('T', ' ').substring(0, 19);
@@ -116,6 +109,25 @@ describe('module paragraphs', () => {
     tx.stats = statsWith({});
     expect(tx.dailyReport({ since: SINCE, now: NOW })).toBe('No requests were served.');
 
+  });
+
+  test('rest: reads, searches, writes and transactions for each endpoint', () => {
+    const module = Object.create(RestModule.prototype);
+    module.endpoints = [{ path: '/fhir/r4' }, { path: '/fhir/r5' }];
+    const r4 = { read: 1000, vread: 200, 'search-type': 40, 'search-system': 2, create: 3, update: 4, 'conditional-update': 1,
+      patch: 1, delete: 1, transaction: 2, batch: 1, 'history-instance': 5, operation: 3 };
+    const old = { read: 1 };  // an endpoint no longer configured
+    const total = [r4, old].reduce((t, o) => t + Object.values(o).reduce((a, b) => a + b, 0), 0);
+    module.stats = { countsSince: () => ({ total, operations: {}, endpoints: { '/fhir/r4': r4, '/fhir/old': old }, persisted: true }) };
+    expect(module.dailyReport({ since: SINCE, now: NOW })).toBe('1,264 requests were served.\n\n' +
+      '- /fhir/r4: 1,200 reads, 42 searches, 10 writes, 2 transactions (and 1 batch, 8 other requests)\n' +
+      '- /fhir/r5: 0 reads, 0 searches, 0 writes, 0 transactions\n' +
+      '- /fhir/old: 1 read, 0 searches, 0 writes, 0 transactions');
+
+    module.stats = statsWith({});
+    expect(module.dailyReport({ since: SINCE, now: NOW })).toBe('No requests were served.\n\n' +
+      '- /fhir/r4: 0 reads, 0 searches, 0 writes, 0 transactions\n' +
+      '- /fhir/r5: 0 reads, 0 searches, 0 writes, 0 transactions');
   });
 
   test('registry: client requests, servers registered, and those that never answered', () => {
@@ -169,7 +181,7 @@ describe('module paragraphs', () => {
   test('packages: downloads served and new versions found', async () => {
     const module = Object.create(PackagesModule.prototype);
     module.stats = statsWith({ download: 42, version: 100, page: 7 });
-    module.db = await asyncDb([
+    module.db = nodeDb([
       'CREATE TABLE PackageVersions (Id TEXT, Version TEXT, Indexed DATETIME)',
       `INSERT INTO PackageVersions VALUES ('hl7.fhir.us.core', '7.0.0', '${utc(SINCE + HOUR)}')`,
       `INSERT INTO PackageVersions VALUES ('hl7.fhir.us.core', '7.0.1', '${utc(SINCE + 2 * HOUR)}')`,
@@ -186,7 +198,7 @@ describe('module paragraphs', () => {
 
   test('shl: QR codes created in either form, accesses, and the documents behind them', async () => {
     const module = Object.create(SHLModule.prototype);
-    module.db = await asyncDb([
+    module.db = nodeDb([
       'CREATE TABLE SHL (uuid TEXT PRIMARY KEY, vhl BOOLEAN, created_at DATETIME)',
       'CREATE TABLE SHLFiles (id TEXT, shl_uuid TEXT)',
       'CREATE TABLE SHLViews (id INTEGER PRIMARY KEY, shl_uuid TEXT, created_at DATETIME)',
@@ -206,7 +218,7 @@ describe('module paragraphs', () => {
 
   test('publisher: runs started and finished', async () => {
     const module = Object.create(PublisherModule.prototype);
-    module.db = await asyncDb([
+    module.db = nodeDb([
       "CREATE TABLE tasks (id INTEGER PRIMARY KEY, status TEXT, building_at DATETIME, completed_at DATETIME, failed_at DATETIME)",
       `INSERT INTO tasks (status, building_at, completed_at) VALUES ('complete', '${utc(SINCE + HOUR)}', '${utc(SINCE + 2 * HOUR)}')`,
       `INSERT INTO tasks (status, building_at, failed_at) VALUES ('failed', '${utc(SINCE + 3 * HOUR)}', '${utc(SINCE + 4 * HOUR)}')`,

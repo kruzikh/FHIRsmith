@@ -1,62 +1,27 @@
 'use strict';
 
-// SNOMED CT ECL with description filters ({{ term = ... }}, dialect, language, type, active; 1.0.4
-// #401 narrows the term filters by the text index) and compound ECL: the same concepts as
-// cs-snomed.js, in its order (_eclIntersect: the right side's; _eclUnion: the left's, then the
-// right's; _eclMinus: the left's; refinements and {{ }} filters: their base's; << X: X first; <<! X:
-// X, then its children in release order), on the test edition's cache and its reverse-loaded file.
+// SNOMED CT ECL on sqlite-v2 over the test edition (the RF2 in tx/data/snomed): description filters
+// ({{ term = ... }}, dialect, language, type, active), compound ECL, {{ + HISTORY }}, reversed is-a,
+// and the ECL the engine hands to main's ECL evaluator (sct-main-ecl.js).
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
-const { SnomedServicesFactory } = require('../../tx/cs/cs-snomed');
-const { SnomedImporter } = require('../../tx/importers/import-sct.module');
-// main's importer requires the license the edition is distributed under (cache format 21)
-const SCT_LICENSE = path.join(__dirname, '../../tx/data/snomed/license.txt');
-const { importSnomedV2FromCache } = require('../../tx/importers/import-sct-v2-cache.module');
+const { TerminologyBuilder } = require('../../tx/importers/sqlite-v2/builder');
+const { openStore } = require('../../tx/sqlite-v2/store');
+const { Compiler } = require('../../tx/sqlite-v2/engine/compile');
+const { Engine } = require('../../tx/sqlite-v2/engine/engine');
 const { loadSqliteV2Factory } = require('../../tx/sqlite-v2');
 const { OperationContext } = require('../../tx/operation-context');
 const { TestUtilities } = require('../test-utilities');
+const { tmpDir, importSnomedTestEdition } = require('../helpers/sqlite-v2-test-helpers');
 
-const SRC = path.resolve(__dirname, '../../tx/data/snomed');
-let dir, op, main, engine;
-
-const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
-function mergeSnapshot(src, dst) {
-  const groups = new Map();
-  for (const f of walk(src)) {
-    if (!f.endsWith('.txt') || /Readme/i.test(f)) continue;
-    const rel = path.relative(src, f);
-    const key = path.join(path.dirname(rel), path.basename(rel).replace(/_(INT|TEST1000003|LO1010000)_/, '_MERGED_'));
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(f);
-  }
-  for (const [k, files] of groups) {
-    const out = path.join(dst, k);
-    fs.mkdirSync(path.dirname(out), { recursive: true });
-    fs.writeFileSync(out, files.flatMap((f, i) => fs.readFileSync(f, 'utf8').split(/\r?\n/).filter(Boolean).slice(i ? 1 : 0)).join('\n') + '\n');
-  }
-}
-
-async function mainCache(snap, dest, language) {
-  const quiet = jest.spyOn(console, 'log').mockImplementation(() => {});
-  try {
-    await new SnomedImporter({ source: snap, dest, edition: '31000003106', version: '20250909',
-      uri: 'http://snomed.info/sct/31000003106/version/20250909', language, license: SCT_LICENSE, verbose: false, overwrite: true }).run();
-  } finally { quiet.mockRestore(); }
-}
+let dir, op, engine;
 
 beforeAll(async () => {
-  dir = fs.mkdtempSync(path.join(process.env.SQLITE_V2_TEST_TMP || os.tmpdir(), 'sqlite-v2-sct-ecl-'));
+  dir = tmpDir('sqlite-v2-sct-ecl-');
   const langDefs = await TestUtilities.loadLanguageDefinitions();
   op = new OperationContext('en', await TestUtilities.loadTranslations(langDefs));
-  const snap = path.join(dir, 'Snapshot');
-  mergeSnapshot(SRC, snap);
-  await mainCache(snap, path.join(dir, 't.cache'), 'en-US');
-  main = new SnomedServicesFactory(op.i18n, path.join(dir, 't.cache'));
-  await main.load();
-  await importSnomedV2FromCache({ source: path.join(dir, 't.cache'), dest: path.join(dir, 't.db'), overwrite: true, normalForms: false, log: () => {} });
-  engine = await loadSqliteV2Factory(op.i18n, path.join(dir, 't.db'));
+  engine = await loadSqliteV2Factory(op.i18n, await importSnomedTestEdition(dir));
 }, 180000);
 
 afterAll(async () => {
@@ -75,46 +40,271 @@ async function ecl(factory, text) {
   return out;
 }
 
-async function same(text) {
-  const want = await ecl(main, text);
-  expect([text, await ecl(engine, text)]).toEqual([text, want]);
-  return want;
-}
+const v2 = (text) => ecl(engine, text);
 
-describe('SNOMED CT ECL description filters and compound ECL, as cs-snomed.js', () => {
-  test('description filters: term, dialect, language, type, active', async () => {
-    for (const e of ['<< 159033005 {{ term = "dietitian" }}', '<< 159033005 {{ term = "renal diet" }}', '<< 159033005 {{ term = "DIET" }}',
-      '<< 159033005 {{ term = ("renal" "liver") }}', '<< 159033005 {{ term = wild:"*dietitian" }}', '<< 159033005 {{ term != "renal" }}',
-      '<< 159033005 {{ term = "a" }}', '<< 159033005 {{ term = "dietitian", dialect = en-us }}', '<< 159033005 {{ dialect = en-us (prefer) }}',
-      '<< 159033005 {{ dialect = en-gb }}', '<< 159033005 {{ term = "dietitian", language = en }}', '<< 159033005 {{ term = "dietitian", type = fsn }}',
-      '<< 159033005 {{ term = "dietitian", active = true }}', '<< 159033005 {{ term = "dietitian", active = false }}',
-      '<< 159033005 {{ D term = "dietitian" }} {{ D term = "renal" }}', '<< 138875005 {{ term = "dietitian" }}']) await same(e);
-    expect((await same('<< 159033005 {{ term = "dietitian", dialect = en-us }}')).length).toBeGreaterThan(1);
-    expect((await same('<< 159033005 {{ term = "dietitian" }}'))[0]).toBe('159033005');
+describe('SNOMED CT ECL description filters and compound ECL', () => {
+  test('description filters: term, dialect', async () => {
+    expect((await v2('<< 159033005 {{ term = "dietitian", dialect = en-us }}')).length).toBeGreaterThan(1);
+    expect((await v2('<< 159033005 {{ term = "dietitian" }}'))[0]).toBe('159033005');
   });
 
-  test('compound ECL in cs-snomed.js\'s order', async () => {
-    for (const e of ['<< 309413008 OR << 159033005', '<< 159033005 OR << 309413008', '<< 159033005 AND << 309413008', '<< 309413008 AND << 159033005',
-      '<< 159033005 AND *', '* AND << 159033005', '<< 159033005 MINUS << 309413008', '<<! 159033005', '<< 159033005', '< 159033005',
-      '(<< 159033005 {{ term = "renal" }}) OR (<< 159033005 {{ term = "liver" }})', '<< 159033005 MINUS (<< 159033005 {{ term = "renal" }})']) await same(e);
-    expect((await same('<< 309413008 OR << 159033005'))[0]).toBe('309413008');
+  test('compound ECL: a union lists its left side first', async () => {
+    expect((await v2('<< 309413008 OR << 159033005'))[0]).toBe('309413008');
+  });
+
+  test('{{ + HISTORY-* }} preserves focus-first ordering before added inactive concepts', async () => {
+    for (const e of [
+      '<< 404684003 {{ + HISTORY-MIN }}',
+      '<< 404684003 {{ + HISTORY-MOD }}',
+      '<< 404684003 {{ + HISTORY-MAX }}',
+    ]) {
+      const got = await v2(e);
+      expect(got[0]).toBe('404684003');
+    }
+  });
+
+  test('?fhir_vs=refset lists the reference sets, including language refsets', async () => {
+    const got = (await engine.buildKnownValueSet('http://snomed.info/sct?fhir_vs=refset', null)).compose.include[0].concept
+      .map((c) => c.code).sort();
+    expect(got).toContain('900000000000509007');
+    expect(got).toContain('900000000000508004');
+  });
+});
+
+// tx.fhir.org, 2026-12: {{ + HISTORY }} on the US and UK editions held the event loop for
+// 2.4-6.3 s: each evaluation read the whole of each association refset. The index is built once
+// per file, in ranges with a pause between (store.historyIndexG), and kept
+describe('SNOMED CT ECL {{ + HISTORY }}', () => {
+  test('adds the inactive concepts associated with the selection', async () => {
+    expect(await ecl(engine, '<< 74400008 {{ + HISTORY }}')).toContain('307530000');
+  });
+
+  test('each association refset is read once for the file, in ranges with a pause between; later evaluations use the index', async () => {
+    const S = engine.store;
+    S._historyIndexes = null;
+    const reads = jest.spyOn(S, 'refsetMemberRows');
+    const pauses = jest.spyOn(op, 'checkAndYield');
+    try {
+      const first = await ecl(engine, '<< 74400008 {{ + HISTORY }}');
+      const read = reads.mock.calls.length;
+      expect(read).toBeGreaterThan(0);
+      // every read in a range of concepts
+      for (const call of reads.mock.calls) expect(call[2] && call[2].concepts).toBeTruthy();
+      expect(pauses).toHaveBeenCalled();
+      expect(await ecl(engine, '<< 74400008 {{ + HISTORY }}')).toEqual(first);
+      await ecl(engine, '<< 49755003 {{ + HISTORY }}');
+      expect(reads.mock.calls.length).toBe(read);
+      // what is kept: a frozen bitmap of the targets, and typed arrays
+      const [index] = S._historyIndexes.values();
+      expect(index.targets.isFrozen).toBe(true);
+      expect(index.sources).toBeInstanceOf(Uint32Array);
+      expect(index.starts[index.keys.length]).toBe(index.sources.length);
+    } finally {
+      reads.mockRestore();
+      pauses.mockRestore();
+    }
+  });
+});
+
+describe('SNOMED CT ECL reversed is-a (triage B6)', () => {
+  test('R 116680003 |Is a| = X is X\'s parents; 116680003 = X its children', async () => {
+    for (const x of ['126081001', '763158003', '105590001']) {
+      const parents = await v2('* : R 116680003 = ' + x);
+      expect(new Set(parents)).toEqual(new Set(await v2('>! ' + x)));
+      expect(parents.length).toBeGreaterThan(0);
+      expect(new Set(await v2('* : 116680003 = ' + x))).toEqual(new Set(await v2('<! ' + x)));
+    }
+  });
+});
+
+describe('SNOMED CT ECL brackets with nothing else in them', () => {
+  test('(X) is X: the same codes, in the same order', async () => {
+    for (const [bracketed, plain] of [['<< (*)', '<< *'], ['< ((*))', '< *'], ['<! (*)', '<! *'], ['(*)', '*'],
+      ['<< (404684003)', '<< 404684003'], ['< (404684003)', '< 404684003'], ['>> (126081001)', '>> 126081001']]) {
+      const got = await v2(bracketed);
+      expect([bracketed, got.length > 0]).toEqual([bracketed, true]);
+      expect(got).toEqual(await v2(plain));
+    }
+  });
+
+  test('<< (*) and < (*) compile as every concept, not a hierarchy probe of each', () => {
+    const c = new Compiler({ store: engine.store, grammar: {} });
+    expect(c.ecl('<< (*)')).toEqual(c.ecl('<< *'));
+    expect(c.ecl('<< (*)')).toEqual({ t: 'all' });
+    expect(c.ecl('< ((*))')).toEqual(c.ecl('< *'));
+    expect(c.ecl('< (404684003)')).toEqual(c.ecl('< 404684003'));
+    // brackets that hold more than the expression stay as they were
+    expect(c.ecl('<< (* {{ C active = true }})')).not.toEqual(c.ecl('<< *'));
   });
 });
 
 describe('SNOMED CT ECL the engine hands to main\'s ECL (sct-main-ecl.js)', () => {
-  test('evaluated by main\'s (async) ECL first, then compiled: the same codes as cs-snomed.js', async () => {
+  test('evaluated by main\'s (async) ECL first, then compiled', async () => {
     const texts = ['< 404684003 : { [1..1] 363698007 = << 123037004 }', '< 404684003 : { [0..1] 363698007 = * }'];
     for (const text of texts) {
-      const want = await same(text);
+      const want = await v2(text);
       expect([text, want.length > 0]).toEqual([text, true]);
       // the engine did not evaluate it: main's result is kept for the file
       expect(engine.store._mainEcl && engine.store._mainEcl.has(text)).toBe(true);
     }
   });
 
+  test('member filters {{ M ... }} inside fallback ECL (getMemberKindsAndValues / getMember)', async () => {
+    // Role-group OR / cardinality / != triggers eclFallback to sct-main-ecl.js; inside it,
+    // cs-snomed.js indexes = filters on integer/string member fields via getMemberKindsAndValues + getMember.
+    const positiveCases = [
+      '(< 404684003 : { [1..2] 363698007 = << 123037004 OR 116676008 = * }) OR (^ 1000901000003102 {{ M mapGroup = #1, mapPriority = #1 }})',
+      '(< 404684003 : { [1..2] 363698007 != << 123037004 OR 363698007 != (^ 1000901000003102 {{ M mapGroup = #1, mapPriority = #1 }}) })',
+      '(< 404684003 : { [1..2] 363698007 = << 123037004 OR 116676008 = * }) OR (^ 1000901000003102 {{ M mapTarget = "S36.115" }})',
+      '(^ 1000901000003102 {{ M mapGroup = #2, mapTarget = "Y92.9" }}) : { [0..1] 363698007 = * }'
+    ];
+    for (const text of positiveCases) {
+      const want = await v2(text);
+      expect([text, want.length > 0]).toEqual([text, true]);
+      expect(engine.store._mainEcl && engine.store._mainEcl.has(text)).toBe(true);
+    }
+    expect(await v2('(^ 1000901000003102 {{ M mapGroup = #2, mapTarget = "Y92.9" }}) : { [0..1] 363698007 = * }')).toEqual(['262797004']);
+
+    // Empty-result case matching Seed 7 shape
+    const emptyCase = '(^ 1000901000003102 {{ M mapGroup = #1, mapPriority = #1 }}) : { [1..2] 363698007 != * OR 116676008 != (^ 1000901000003102 {{ M mapGroup = #1, mapPriority = #1 }}) }, { 363698007 = 1000901000003102 }';
+    expect(await v2(emptyCase)).toEqual([]);
+    expect(engine.store._mainEcl && engine.store._mainEcl.has(emptyCase)).toBe(true);
+  });
+
+  test('a request stopped while main\'s ECL evaluates (out of time, the client gone): 422 too-costly, and not kept for the next request', async () => {
+    const text = '< 404684003 : { [1..1] 116676008 = * }';
+    const stopped = async (factory, how) => {
+      const ctx = new OperationContext('en', op.i18n);
+      if (how === 'client gone') ctx.markClientGone();
+      else { ctx.timeLimit = -1; OperationContext._checkCounter = 1000; } // the next time check fails
+      const p = await factory.build(ctx, []);
+      const prep = await p.getPrepContext(true, null);
+      try {
+        await p.filter(prep, true, 'constraint', '=', text);
+        return 'no error';
+      } catch (e) {
+        return { cause: e.cause, status: e.statusCode, msgId: e.msgId || null, abandoned: !!e.abandoned };
+      }
+    };
+    for (const how of ['out of time', 'client gone']) {
+      expect([how, await stopped(engine, how)]).toEqual([how, expect.objectContaining({ cause: 'too-costly', status: 422 })]);
+      expect(engine.store._mainEcl && engine.store._mainEcl.has(text)).toBeFalsy();
+    }
+    // the next request evaluates it
+    expect((await v2(text)).length).toBeGreaterThan(0);
+    expect(engine.store._mainEcl.has(text)).toBe(true);
+  });
+
+  test('main\'s ECL results kept stay within eclCacheMaxConcepts, every file\'s together; one bigger is not kept', async () => {
+    const M = require('../../tx/sqlite-v2/sct-main-ecl');
+    const was = M.keptResults.maxConcepts;
+    const texts = ['< 404684003 : { [1..1] 363698007 = << 123037004 }', '< 404684003 : { [0..1] 363698007 = * }'];
+    try {
+      M.keptResults.clear();
+      const sizes = [];
+      for (const t of texts) sizes.push((await M.resolveMainEcl(engine.store, t)).order.length);
+      expect(sizes.every((n) => n > 0)).toBe(true);
+      expect(M.keptResults.total).toBe(sizes[0] + sizes[1]);
+      // room for the larger only: the least recently used goes
+      M.keptResults.clear();
+      M.keptResults.maxConcepts = Math.max(...sizes);
+      for (const t of texts) await M.resolveMainEcl(engine.store, t);
+      expect(M.keptResults.total).toBeLessThanOrEqual(M.keptResults.maxConcepts);
+      expect(M.mainEclResult(engine.store, texts[1])).toBeDefined();
+      if (sizes[0] + sizes[1] > M.keptResults.maxConcepts) expect(M.mainEclResult(engine.store, texts[0])).toBeUndefined();
+      // one bigger than the limit: given to the request, not kept
+      M.keptResults.clear();
+      M.keptResults.maxConcepts = 1;
+      const r = await M.resolveMainEcl(engine.store, texts[1]);
+      expect(r.order.length).toBe(sizes[1]);
+      expect([M.keptResults.size, M.mainEclResult(engine.store, texts[1])]).toEqual([0, undefined]);
+    } finally {
+      M.keptResults.maxConcepts = was;
+      M.keptResults.clear();
+    }
+  });
+
+  test('withMainEcl: one pass per distinct expression, kept for the request; no progress is Unsupported', async () => {
+    const M = require('../../tx/sqlite-v2/sct-main-ecl');
+    const pins = new Map();
+    const texts = Array.from({ length: 40 }, (_, k) => `< 404684003 : { [0..${k + 1}] 363698007 = * }`);
+    let passes = 0;
+    if (engine.store._mainEcl) engine.store._mainEcl.clear(); // (earlier tests evaluated some)
+    // a compile that needs each in turn (as a compose of 40 includes does)
+    const got = await M.withMainEcl(() => {
+      passes++;
+      for (const t of texts) if (M.mainEclResult(engine.store, t, pins) === undefined) throw new M.NeedsMainEcl(engine.store, t);
+      return 'compiled';
+    }, op, pins);
+    expect([got, passes, pins.size]).toEqual(['compiled', 41, 40]);
+    // the request's results are its own: dropping the file's doesn't undo them
+    engine.store._mainEcl.clear();
+    expect(texts.every((t) => M.mainEclResult(engine.store, t, pins) !== undefined)).toBe(true);
+    // a compile that asks for one it was given (no progress) gives up as Unsupported, not NeedsMainEcl
+    await expect(M.withMainEcl(() => { throw new M.NeedsMainEcl(engine.store, texts[0]); }, op, pins)).rejects.toMatchObject({ unsupported: true });
+  });
+
   test('an unknown concept in such ECL is reported as before (a filter error, at compile)', async () => {
     const p = await engine.build(op, []);
     const prep = await p.getPrepContext(true, null);
     await expect(p.filter(prep, true, 'constraint', '=', '< 404684003 : { [1..1] 363698007 = << 999999999999 }')).rejects.toThrow();
+  });
+});
+
+describe('{{ + HISTORY-* }} ignores description-level association refsets (item subjects)', () => {
+  test('HISTORY-MAX skips 900000000000531004 |REFERS TO| and item rows in mixed association refsets', () => {
+    const dbPath = path.join(dir, 'history-item-refset.db');
+    const b = new TerminologyBuilder(dbPath, { overwrite: true, importer: 'test' });
+    b.codeSystem({ uri: 'http://snomed.info/sct', version: 'http://snomed.info/sct/900000000000207008/version/20260701' });
+    b.reading({
+      meta: { grammar: 'snomed' },
+      filters: [{ code: 'constraint', operators: ['='], reads: 'grammar' }]
+    });
+    const isa = b.property({ code: '116680003', shape: 'link', subsumption: true, refinable: true });
+    const c = {
+      histRoot: b.concept('900000000000522004', { active: true, display: 'Historical association' }),
+      sameAs: b.concept('900000000000527005', { active: true, display: 'SAME AS association reference set' }),
+      wasA: b.concept('900000000000528000', { active: true, display: 'WAS A association reference set' }),
+      refersTo: b.concept('900000000000531004', { active: true, display: 'REFERS TO concept association reference set' }),
+      mod: b.concept('900000000000207008', { active: true, display: 'SNOMED CT core module' }),
+      asthma: b.concept('195967001', { active: true, display: 'Asthma' }),
+      asthmaticEos: b.concept('233691007', { active: true, display: 'Asthmatic pulmonary eosinophilia' }),
+      pulmEos: b.concept('367542003', { active: true, display: 'Pulmonary eosinophilia' }),
+      oldAsthma: b.concept('100001', { active: false, display: 'Old asthma' }),
+      oldEos: b.concept('100002', { active: false, display: 'Old asthmatic pulmonary eosinophilia' })
+    };
+    b.link(c.sameAs, isa, c.histRoot);
+    b.link(c.wasA, isa, c.histRoot);
+    b.link(c.refersTo, isa, c.histRoot);
+    b.link(c.asthmaticEos, isa, c.asthma);
+    const fields = [{ name: 'effectiveTime', type: 't' }, { name: 'moduleId', type: 'c' }, { name: 'targetComponentId', type: 'c', target: true }];
+    const pSameAs = b.property({ code: '900000000000527005', concept: c.sameAs, shape: 'record', fields });
+    const pWasA = b.property({ code: '900000000000528000', concept: c.wasA, shape: 'record', fields });
+    const pRefersTo = b.property({ code: '900000000000531004', concept: c.refersTo, shape: 'record', fields });
+    const inactiveDesc1 = b.item(c.pulmEos, { language: 'en', text: 'Eosinophilic asthma', active: false });
+    const inactiveDesc2 = b.item(c.pulmEos, { language: 'en', text: 'Asthma-like eosinophilia', active: false });
+    b.record(pSameAs, c.oldAsthma, { target: c.asthma, fields: ['20220228', c.mod] });
+    b.record(pWasA, c.oldEos, { target: c.asthmaticEos, fields: ['20220228', c.mod] });
+    b.record(pWasA, inactiveDesc2, { target: c.asthma, fields: ['20220228', c.mod] });
+    b.record(pRefersTo, inactiveDesc1, { target: c.asthmaticEos, fields: ['20220228', c.mod] });
+    b.finish();
+
+    const s = openStore(dbPath);
+    try {
+      const eng = new Engine(s);
+      const evalEcl = (text) => {
+        const comp = new Compiler({ store: s, grammar: {} });
+        const bm = eng.evaluate(comp.ecl(text));
+        const rows = s.conceptRows(bm.toArray());
+        return bm.toArray().map((id) => rows.get(id).code).sort();
+      };
+      expect(evalEcl('<< 195967001 {{ + HISTORY-MAX }}')).toEqual(['100001', '100002', '195967001', '233691007']);
+      expect(evalEcl('<< 195967001 {{ + HISTORY (900000000000531004) }}')).toEqual(['195967001', '233691007']);
+      expect(evalEcl('<< 195967001 {{ + HISTORY (900000000000528000) }}')).toEqual(['100002', '195967001', '233691007']);
+      expect(s.refsetMemberRows(s.idOf('900000000000531004'), null, { conceptsOnly: true })).toEqual([]);
+      expect(() => evalEcl('(<< 195967001).1166760')).toThrow('The SNOMED CT Concept 1166760 is not known');
+    } finally {
+      s.close();
+    }
   });
 });

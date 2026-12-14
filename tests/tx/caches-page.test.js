@@ -75,6 +75,11 @@ describe('the caches page', () => {
       expect(names).toContain(name);
     }
     expect(report.find(r => r.name === 'Client caches (cache-ids)').entries).toBe(1);
+    // and how much: the client caches in concepts, the expansion caches in codes
+    expect(report.find(r => r.name === 'Client caches (cache-ids)')).toMatchObject({ heldUnit: 'concepts', held: expect.any(Number) });
+    expect(report.find(r => r.name === 'Client caches (cache-ids)').held).toBeGreaterThan(0);
+    expect(report.find(r => r.name === 'Expansion cache')).toMatchObject({ heldUnit: 'codes', held: expect.any(Number) });
+    expect(report.find(r => r.name === 'Parsed language tags').heldUnit).toBeNull();
     // anyone sees what they hold; only an administrator the buttons
     const res = await request(app).get(`${R5}/caches`);
     expect(res.status).toBe(200);
@@ -146,6 +151,6 @@ describe('the caches page', () => {
     // the filter results on package value sets are (they have their own budget, so emptying
     // them doesn't depend on how many value sets there are); what is kept with loaded content is not
     expect(names).toContain('Filter results on package value sets (process)');
-    expect(names).not.toContain('SNOMED CT indexes built as they are used (process)');
+    expect(names).not.toContain('Text indexes in memory (code systems) (process)');
   });
 });

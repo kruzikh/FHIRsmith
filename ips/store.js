@@ -17,8 +17,8 @@
  * @module ips/store
  */
 
-const Database = require('better-sqlite3');
-const { indexDocument, parseSearch, compositionOf, patientOf, identifierClause } = require('./search');
+const Database = require('../library/sql/better-sqlite3');
+const { parseSearch, compositionOf, patientOf, identifierClause } = require('./search');
 const patients = require('./patients');
 const fhirJson = require('../library/fhir/fhir-json');
 
@@ -343,6 +343,11 @@ class IpsStore {
       // none), 'any' (any logged in user), 'approved' (users given the ips submitter role)
       this.db.exec('ALTER TABLE projects ADD COLUMN submit_users TEXT');
     }
+    if (!has('projects', 'closed')) {
+      // when the project was closed (ISO date-time); null while it is open. A closed project
+      // takes no more documents
+      this.db.exec('ALTER TABLE projects ADD COLUMN closed TEXT');
+    }
     if (!has('documents', 'submitted_by')) {
       // the user who submitted the document ("Name (login)"), when a user did
       this.db.exec('ALTER TABLE documents ADD COLUMN submitted_by TEXT');
@@ -491,12 +496,15 @@ class IpsStore {
 
   // ---- projects ----
 
-  /** All projects, with their document counts; by name. (Their managers are the server's: IpsModule.projectsWithManagers) */
+  /**
+   * All projects, with their document counts; the open ones, then the closed ones, each by name.
+   * (Their managers are the server's: IpsModule.projectsWithManagers)
+   */
   projects() {
     return this.db.prepare(`
-      SELECT p.id, p.code, p.name, p.description, p.created,
+      SELECT p.id, p.code, p.name, p.description, p.created, p.closed,
         (SELECT COUNT(*) FROM documents d WHERE d.project_id = p.id) AS documents
-      FROM projects p ORDER BY p.name COLLATE NOCASE, p.code`).all();
+      FROM projects p ORDER BY (p.closed IS NOT NULL), p.name COLLATE NOCASE, p.code`).all();
   }
 
   /** @returns {Object|null} the project, including its token */
@@ -560,6 +568,11 @@ class IpsStore {
       COALESCE(SUM(cost_usd), 0) AS cost, SUM(cost_usd IS NOT NULL) AS costed FROM ai_calls WHERE project_id = ? AND at_ms >= ?`).get(projectId, sinceMs);
   }
 
+  /** Close a project (it takes no more documents), or open it again. */
+  setProjectClosed(id, closed) {
+    return this.db.prepare('UPDATE projects SET closed = ? WHERE id = ?').run(closed ? new Date().toISOString() : null, id).changes > 0;
+  }
+
   /** Set (or, with null, clear) the token submissions to the project must carry. */
   setProjectToken(id, token) {
     return this.db.prepare('UPDATE projects SET token = ? WHERE id = ?').run(token || null, id).changes > 0;
@@ -585,14 +598,16 @@ class IpsStore {
 
   /**
    * Store a document that has already been validated. The bundle gets its id (the
-   * serial the database assigns) and meta.lastUpdated here, and is indexed.
+   * serial the database assigns) and meta.lastUpdated here, and its index rows are stored.
    *
    * @param {number} projectId
    * @param {Object} bundle - the document; changed in place (id, meta.lastUpdated)
    * @param {{ip?: string, source: string, receivedMs: number}} info
+   * @param {Array} [indexRows] - the document's search index rows (search.js indexDocument):
+   *   worked out beforehand, as FHIRPath evaluation is asynchronous and this is one transaction
    * @returns {number} the document's id
    */
-  insert(projectId, bundle, info) {
+  insert(projectId, bundle, info, indexRows = []) {
     const received = new Date(info.receivedMs).toISOString();
     bundle.meta = { ...(bundle.meta || {}), lastUpdated: received };
     delete bundle.meta.versionId;
@@ -613,7 +628,7 @@ class IpsStore {
       fhirJson.copyNotes(bundle, stored);
       const json = fhirJson.stringify(stored);
       this.db.prepare('UPDATE documents SET json = ?, size = ? WHERE id = ?').run(json, Buffer.byteLength(json, 'utf8'), id);
-      for (const row of indexDocument(stored)) {
+      for (const row of indexRows) {
         this.stmts.insertIndex.run({ doc_id: id, ...row });
       }
       this.matchPatient(projectId, id, stored, info.receivedMs);
@@ -838,7 +853,7 @@ class IpsStore {
       return { total, rows: [] };
     }
     if (!options.withJson) {
-      const cols = 'd.id, d.received, d.source, d.status, d.status_message, d.size, d.patient_name, d.patient_gender, d.patient_birth, d.comp_date, d.comp_title, d.nationality';
+      const cols = 'd.id, d.received, d.source, d.status, d.status_message, d.size, d.patient_name, d.patient_gender, d.patient_birth, d.comp_date, d.comp_title, d.nationality, d.patient_id';
       const rows = this.db.prepare(`SELECT ${cols} FROM documents d ${w} ORDER BY ${search.orderBy} LIMIT ? OFFSET ?`)
         .all(...args, ...search.orderArgs, search.count, search.offset);
       return { total, rows, truncated: false };

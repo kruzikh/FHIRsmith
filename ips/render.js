@@ -28,6 +28,7 @@ const profiles = require('./profiles');
 const { terminologyOf, systemName, describeVersion, linkForSystem, linkForCode, isExternalSystem, SECTION_ORDER } = require('./terminology');
 const { issueSummary, checkOf, translationOf } = require('./pipeline');
 const { jurisdiction } = require('./jurisdictions');
+const { linkCanonicals } = require('./canonicals');
 const { summaryOf, STEP_TIMINGS_SAMPLE } = require('./store');
 const { SNOMED_LINKABLE_EDITIONS, editionName } = require('../tx/sct/editions');
 const { nationalityText } = require('./nationality');
@@ -63,6 +64,9 @@ const STYLE = `
   .ips-badge { display: inline-block; padding: 1px 6px; border-radius: 3px; color: white; font-size: 85%; white-space: nowrap; }
   .ips-table { font-size: 90%; }
   .ips-table td, .ips-table th { vertical-align: top; }
+  .ips-table tr.ips-group th { background: #e9ecef; }
+  .ips-table tr.ips-row-link { cursor: pointer; }
+  .ips-table tr.ips-row-link:hover > td { background-color: #e2ecf7; }
   .ips-entry:target { background: #fff3cd; outline: 2px solid #ffc107; }
   details.ips-sql { display: inline-block; margin-left: 8px; font-size: 80%; font-weight: normal; }
   details.ips-sql summary { cursor: pointer; color: #0056b3; }
@@ -245,11 +249,7 @@ const STYLE = `
   .ips-generated .ips-as-submitted { font-size: 85%; color: #6c757d; margin-bottom: 4px; }
   .ips-generated h1 { font-size: 150%; } .ips-generated h2 { font-size: 125%; margin-top: 16px; } .ips-generated h3 { font-size: 110%; }
   .ips-translated { font-size: 80%; color: #fff; background: #6f42c1; border-radius: 3px; padding: 0 5px; cursor: help; }
-  .ips-check { font-size: 130%; font-weight: bold; cursor: help; }
-  .ips-check-in { color: #1e7e34; }
-  .ips-check-international { color: #a35200; }
-  .ips-check-not-in { color: #c82333; }
-  .ips-check-unknown { color: #6c757d; }
+  .ips-term .ips-badge { cursor: help; }
   .ips-inline { display: inline; }
   .ips-tree-tools { margin-bottom: 8px; font-size: 90%; }
   .ips-an { font-size: 90%; }
@@ -266,6 +266,7 @@ const STYLE = `
   .ips-an-ok { color: #1e7e34; }
   .ips-an-narrative { color: #3a4d5e; }
   .ips-an-negation { color: #3a4d5e; }
+  .ips-an-negation.ips-an-warning { color: #8a6100; font-weight: bold; }
   .ips-an-error { color: #c00000; font-weight: bold; }
   .ips-tree-tools .btn { font-size: 90%; padding: 2px 10px; }
   .ips-tt { font-size: 90%; width: auto; min-width: 60%; }
@@ -293,6 +294,16 @@ const STYLE = `
       if (f && f.getAttribute && f.getAttribute('data-confirm') !== null && !window.confirm(f.getAttribute('data-confirm'))) {
         e.preventDefault();
       }
+    });
+    // a row with data-href is a link to it, wherever it is clicked - except on what is in the
+    // row to be clicked for itself (a link, a button), and not when text is being selected
+    document.addEventListener('click', function (e) {
+      if (e.defaultPrevented || e.button !== 0 || !e.target.closest) { return; }
+      var row = e.target.closest('tr[data-href]');
+      if (!row || e.target.closest('a, button, input, select, textarea, label, form')) { return; }
+      if (String(window.getSelection ? window.getSelection() : '') !== '') { return; }
+      var href = row.getAttribute('data-href');
+      if (e.metaKey || e.ctrlKey) { window.open(href, '_blank', 'noopener'); } else { window.location.href = href; }
     });
   }
 </script>`;
@@ -412,26 +423,50 @@ function renderHome(projects, ctx) {
     h += '<p>There are no projects yet' + (ctx.user?.isAdmin ? `: <a href="${escape(ctx.base)}/admin/projects">create one</a>` : '') + '.</p>';
   } else {
     h += '<table class="table table-sm table-striped ips-table"><tr><th>Project</th><th>Code</th><th>Description</th><th>Documents</th></tr>';
+    const groups = projectGroups(projects);
     for (const p of projects) {
+      h += groups.header(p, 4);
       h += `<tr><td><a href="${projectUrl(ctx, p)}">${escape(p.name)}</a></td><td><code>${escape(p.code)}</code></td>` +
         `<td>${escape(p.description || '')}</td><td>${p.documents}</td></tr>`;
     }
     h += '</table>';
   }
   if (ctx.viewerUrl) {
-    h += viewerInstructions(ctx);
+    h += '<p>A system that generates SMART Health Links or Verifiable Health Links for IPS documents can name this server as their viewer: see ' +
+      `<a href="${escape(ctx.base)}/documentation/shl">Using this server as the viewer for your SMART Health Links</a>.</p>`;
   }
   return h;
 }
 
 /**
- * For the home page: how another system makes this server the viewer for the SHLs and VHLs
- * it generates.
+ * The row headers that break a table of projects into the open ones and then the closed ones
+ * (the order store.projects() gives). There are none while no project is closed.
+ * @returns {{header: function(Object, number): string}} header(p, columns): the row to put before p's, or ''
  */
-function viewerInstructions(ctx) {
+function projectGroups(projects) {
+  const any = projects.some(p => p.closed);
+  let last = null;
+  return {
+    header(p, columns) {
+      const closed = !!p.closed;
+      if (!any || closed === last) {
+        return '';
+      }
+      last = closed;
+      return `<tr class="ips-group"><th colspan="${columns}" scope="colgroup">${closed ? 'Closed projects <span class="ips-small" style="font-weight: normal">(they take no more documents)</span>' : 'Open projects'}</th></tr>`;
+    }
+  };
+}
+
+/**
+ * The documentation page (/documentation/shl): how another system makes this server the
+ * viewer for the SHLs and VHLs it generates.
+ */
+function renderShlDocumentation(ctx) {
   const v = escape(ctx.viewerUrl);
   const base = escape(ctx.base);
-  return '<div class="ips-explain"><h3>Using this server as the viewer for your SMART Health Links</h3>' +
+  return STYLE + userBar(ctx) + crumbs(ctx, null, 'Documentation') +
+    '<div class="ips-explain"><h3>Using this server as the viewer for your SMART Health Links</h3>' +
     `<p>This server has an <a href="${base}/view">SHL viewer</a>. A system that generates SMART Health Links (SHL) or Verifiable Health Links (VHL) ` +
     'for IPS documents can name it as the viewer, so that whoever opens the link sees the document here - and, if they want, adds it to one of the projects. ' +
     'It is meant for testing: each step it takes is shown on the page, so it is also a way to see what your SHL server does, and where it goes wrong.</p>' +
@@ -469,7 +504,8 @@ function renderProjects(projects, users, ctx, message) {
   let h = STYLE + userBar(ctx) + crumbs(ctx, null, 'Projects') + alert(message);
   h += '<p>A project\'s managers can be any of the users with the <b>IPS Project Admin</b> role, which the server\'s administrator gives on ' +
     '<a href="/auth/admin/users">the users page</a>. A project\'s code is its address: <code>' + base + '/{code}</code>. ' +
-    'Codes are 2-32 lower case letters, digits and hyphens, and can\'t be changed once a project exists.</p>';
+    'Codes are 2-32 lower case letters, digits and hyphens, and can\'t be changed once a project exists. ' +
+    'A closed project keeps its documents, which can still be read and searched, but takes no more; it can be opened again.</p>';
   const box = (form, u, on, note = '') => `<label class="ips-inline" style="margin-right: 8px; font-weight: normal"><input form="${form}" type="checkbox" name="manager" value="${u.id}"${on ? ' checked' : ''}/> ` +
     `${escape(u.login)}${note}</label>`;
   const managerBoxes = (p, form) => {
@@ -481,15 +517,20 @@ function renderProjects(projects, users, ctx, message) {
     return boxes.join('') || '<span class="ips-small">(no users have the IPS Project Admin role)</span>';
   };
   h += '<table class="table table-sm ips-table"><tr><th>Code</th><th>Name</th><th>Description</th><th>Managers</th><th>Documents</th><th></th></tr>';
+  const groups = projectGroups(projects);
+  const small = 'style="font-size: 85%; padding: 1px 10px"';
   for (const p of projects) {
     const form = `project-${p.id}`;
     const action = `${base}/admin/projects/${p.id}`;
+    h += groups.header(p, 6);
     h += `<tr><td><a href="${projectUrl(ctx, p)}"><code>${escape(p.code)}</code></a></td>` +
       `<td><input form="${form}" type="text" name="name" required class="form-control" style="font-size: 85%" value="${escape(p.name)}"/></td>` +
       `<td><input form="${form}" type="text" name="description" class="form-control" style="font-size: 85%" value="${escape(p.description || '')}"/></td>` +
       `<td>${managerBoxes(p, form)}</td><td>${p.documents}</td>` +
       `<td style="white-space: nowrap"><form id="${form}" method="post" action="${action}" class="ips-inline">${csrfField(ctx.csrf)}` +
       '<button type="submit" class="btn btn-primary ips-btn" style="font-size: 85%; padding: 1px 10px">Save</button></form> ' +
+      `<form method="post" action="${action}/${p.closed ? 'reopen' : 'close'}" class="ips-inline">${csrfField(ctx.csrf)}` +
+      `<button type="submit" class="btn btn-default ips-btn" ${small}>${p.closed ? 'Reopen' : 'Close'}</button></form> ` +
       `<form method="post" action="${action}/delete" class="ips-inline" data-confirm="${escape(`Delete project ${p.code} and its ${p.documents} documents?`)}">${csrfField(ctx.csrf)}` +
       '<button type="submit" class="btn btn-default ips-btn" style="font-size: 85%; padding: 1px 10px">Delete</button></form></td></tr>';
   }
@@ -521,15 +562,25 @@ function select(query, name, values, label, anyLabel) {
 /** The links under a project's title. */
 function projectNav(project, ctx) {
   const purl = projectUrl(ctx, project);
-  let h = `<div class="ips-actions-line"><a class="btn btn-primary" href="${purl}/submit">Submit a document</a> <a class="btn btn-default" href="${purl}/compose">Compose a document</a> <a class="btn btn-default" href="${purl}/Patient">Patients</a> <a class="btn btn-default" href="${purl}/reports">Reports</a>`;
+  // a closed project takes no more documents: nothing to submit, compose or fetch into it
+  let h = '<div class="ips-actions-line">' + (project.closed ? ''
+    : `<a class="btn btn-primary" href="${purl}/submit">Submit a document</a> <a class="btn btn-default" href="${purl}/compose">Compose a document</a> <a class="btn btn-default" href="${purl}/fetch">Fetch a summary</a> `) +
+    `<a class="btn btn-default" href="${purl}/Patient">Patients</a> <a class="btn btn-default" href="${purl}/reports">Reports</a>`;
   if (ctx.canManage) {
     h += ` <a class="btn btn-default" href="${purl}/settings">Settings</a>`;
   }
-  return h + '</div>';
+  h += '</div>';
+  if (project.closed) {
+    h += '<div class="alert alert-warning">This project is closed: it takes no more documents. The documents it has can still be read and searched.</div>';
+  }
+  return h;
 }
 
 /** What submitting on the API needs, for the documentation: '' when anyone can */
 function submitNote(project) {
+  if (project.closed) {
+    return ' (this project is closed: it takes no more documents)';
+  }
   const token = tokenConfigured(project.token);
   const users = project.submit_users === 'any' ? 'a user' : project.submit_users === 'approved' ? 'an approved user' : '';
   if (token && users) {
@@ -541,24 +592,37 @@ function submitNote(project) {
   return token ? ' (this project requires a token: <code>Authorization: Bearer {token}</code>)' : '';
 }
 
-/** The documentation at the foot of a project's page: how to reach it as a FHIR endpoint. */
+/** At the foot of a project's page: its address as a FHIR endpoint, and where the documentation is. */
 function projectDocs(project, ctx) {
   const purl = projectUrl(ctx, project);
-  return '<div class="ips-explain ips-docs"><h3>Documentation</h3>' +
-    `<p>This project is a FHIR endpoint: <code>${purl}</code> (<a href="${purl}/metadata">CapabilityStatement</a>). ` +
+  return `<p class="ips-small">This project is a FHIR endpoint: <code>${purl}</code> (<a href="${purl}/metadata">CapabilityStatement</a>). ` +
+    `See <a href="${escape(ctx.base)}/documentation/endpoint?project=${encodeURIComponent(project.code)}">how to use it</a>.</p>`;
+}
+
+/**
+ * The documentation page (/documentation/endpoint): how to reach a project as a FHIR endpoint.
+ * @param {Object|null} project - the project to write the addresses for (?project=), or null: any project
+ */
+function renderEndpointDocumentation(ctx, project) {
+  const purl = project ? projectUrl(ctx, project) : `${escape(ctx.base)}/{project}`;
+  return STYLE + userBar(ctx) + crumbs(ctx, project, 'Documentation') +
+    '<div class="ips-explain ips-docs"><h3>Using a project as a FHIR endpoint</h3>' +
+    (project
+      ? `<p>The project <b>${escape(project.name)}</b> is a FHIR endpoint: <code>${purl}</code> (<a href="${purl}/metadata">CapabilityStatement</a>). `
+      : `<p>Each project is a FHIR endpoint: <code>${purl}</code>, where <code>{project}</code> is the project's code (its CapabilityStatement is at <code>${purl}/metadata</code>). `) +
     'Documents are IPS Bundles (<code>type: document</code>, a Composition first, with the Patient it refers to) in JSON.</p>' +
     '<table class="table table-sm ips-table ips-api"><tr><th>Request</th><th></th></tr>' +
-    `<tr><td><code>POST ${purl}/Bundle</code></td><td>submit a document${submitNote(project)}; the response is the stored document, with its id</td></tr>` +
+    `<tr><td><code>POST ${purl}/Bundle</code></td><td>submit a document${project ? submitNote(project) : ' (a project may require a token, or a user\'s API token: <code>Authorization: Bearer {token}</code>)'}; the response is the stored document, with its id</td></tr>` +
     `<tr><td><code>GET ${purl}/Bundle/{id}</code></td><td>read a document - JSON for a FHIR client, this web page for a browser (<code>?_format=json</code> forces JSON, <code>?download=1</code> downloads it)</td></tr>` +
     `<tr><td><code>GET ${purl}/Bundle/{id}/$document?...</code></td><td>the document as the source view gives it for download or sharing: parameters <code>source</code> (original | modified), <code>format-type</code> (json | pdf | zip | shl | vhl), ` +
-    '<code>user-sign</code> (as the owner of the API token in <code>Authorization: Bearer</code>), <code>system-sign</code>, <code>patient-notes</code>, <code>regenerate-narrative</code> (true | false); ' +
+    '<code>user-sign</code> (as the owner of the API token in <code>Authorization: Bearer</code>), <code>system-sign</code>, <code>jades</code> (sign as the JAdES proposal has it), <code>patient-notes</code>, <code>regenerate-narrative</code> (true | false); ' +
     'the JSON, a ZIP, a PDF, or the QR code (<code>image/png</code>) of an SHL or VHL: by <code>format-type</code>, else <code>Accept</code> (or <code>_format</code>) - <code>image/png</code> is a VHL\'s - ' +
     '<a href="https://github.com/HealthIntersections/FHIRsmith/blob/main/ips/OperationDefinition-ips-document.json">OperationDefinition</a></td></tr>' +
     `<tr><td><code>GET ${purl}/Bundle?...</code></td><td>search: Bundle's search parameters (<code>_id</code>, <code>identifier</code>, <code>_lastUpdated</code>, <code>composition</code>), chained to the Composition and Patient as ` +
     '<code>composition.date</code>, <code>composition.title</code>, <code>composition.patient.name</code>, <code>composition.patient.gender</code>, <code>composition.patient.birthdate</code>, <code>composition.patient.identifier</code>, ...; ' +
     'with <code>_sort</code>, <code>_count</code>, <code>_offset</code>, <code>_summary=count</code>, and <code>processing-status</code> for where a document is in the pipeline (the CapabilityStatement lists them all)</td></tr>' +
     `<tr><td><code>GET ${purl}/metadata</code></td><td>the CapabilityStatement</td></tr></table>` +
-    '<p class="ips-small">The filters above are the same searches, as the page sends them. See the ' +
+    '<p class="ips-small">The filters on a project\'s page are the same searches, as the page sends them. See the ' +
     '<a href="https://github.com/HealthIntersections/FHIRsmith/blob/main/ips/readme.md">IPS module documentation</a> for the processing pipeline and the document views.</p></div>';
 }
 
@@ -599,7 +663,20 @@ function renderProject(project, query, results, search, ctx, problems) {
 
   const from = results.total === 0 ? 0 : search.offset + 1;
   const to = search.offset + results.rows.length;
-  h += `<p>${from}-${to} of ${results.total} document${results.total === 1 ? '' : 's'}</p>`;
+  // the pages: the same query (the filter, the sort, the page size) at another offset
+  const links = [];
+  if (search.offset > 0) {
+    links.push(`<a href="${escape(qs({ ...query, _offset: '' }) || '?')}">First</a>`);
+    links.push(`<a href="${escape(qs({ ...query, _offset: String(Math.max(0, search.offset - search.count)) }) || '?')}">Previous</a>`);
+  }
+  if (search.count > 0 && search.offset + search.count < results.total) {
+    links.push(`<a href="${escape(qs({ ...query, _offset: String(search.offset + search.count) }))}">Next</a>`);
+    const last = Math.floor((results.total - 1) / search.count) * search.count;
+    links.push(`<a href="${escape(qs({ ...query, _offset: String(last) }))}">Last</a>`);
+  }
+  const pager = links.length > 0 ? ` &nbsp;|&nbsp; ${links.join(' &nbsp;|&nbsp; ')}` : '';
+  const counts = `<p>${from}-${to} of ${results.total} document${results.total === 1 ? '' : 's'}${pager}</p>`;
+  h += counts;
 
   // [sort parameter, heading]; null parameter = not sortable
   const columns = [
@@ -630,8 +707,10 @@ function renderProject(project, query, results, search, ctx, problems) {
   h += '</tr>';
   for (const r of results.rows) {
     const durl = `${purl}/Bundle/${r.id}`;
-    h += `<tr><td><a href="${durl}">${r.id}</a></td>` +
-      `<td><a href="${durl}">${escape(r.patient_name || '(no name)')}</a></td>` +
+    // the whole row opens the document (the script in STYLE); the patient's name, the patient
+    const name = escape(r.patient_name || '(no name)');
+    h += `<tr class="ips-row-link" data-href="${durl}"><td><a href="${durl}">${r.id}</a></td>` +
+      `<td>${r.patient_id ? `<a href="${purl}/Patient/${r.patient_id}" title="This patient, and their documents">${name}</a>` : name}</td>` +
       `<td>${escape(r.patient_gender || '')}</td>` +
       `<td class="ips-date">${escape(r.patient_birth || '')}</td>` +
       `<td class="ips-date" title="${escape(r.comp_date || '')}">${escape(dateOnly(r.comp_date))}</td>` +
@@ -646,19 +725,8 @@ function renderProject(project, query, results, search, ctx, problems) {
     h += '</tr>';
   }
   h += '</table>';
-
-  const links = [];
-  if (search.offset > 0) {
-    links.push(`<a href="${escape(qs({ ...query, _offset: '' }) || '?')}">First</a>`);
-    links.push(`<a href="${escape(qs({ ...query, _offset: String(Math.max(0, search.offset - search.count)) }))}">Previous</a>`);
-  }
-  if (search.count > 0 && search.offset + search.count < results.total) {
-    links.push(`<a href="${escape(qs({ ...query, _offset: String(search.offset + search.count) }))}">Next</a>`);
-    const last = Math.floor((results.total - 1) / search.count) * search.count;
-    links.push(`<a href="${escape(qs({ ...query, _offset: String(last) }))}">Last</a>`);
-  }
-  if (links.length > 0) {
-    h += `<p>${links.join(' &nbsp;|&nbsp; ')}</p>`;
+  if (pager) {
+    h += counts;
   }
   h += projectDocs(project, ctx);
   return h;
@@ -711,6 +779,15 @@ function renderSettings(project, ctx, message, options = {}) {
   const purl = projectUrl(ctx, project);
   let h = STYLE + userBar(ctx) + crumbs(ctx, project, 'Settings') + alert(message, message && /must|cannot|not a URL|Unknown|no model|no API key/.test(message) ? 'danger' : 'success');
   const users = project.submit_users === 'any' || project.submit_users === 'approved' ? project.submit_users : '';
+  h += '<h3>Open or closed</h3>';
+  h += project.closed
+    ? `<p>This project is <b>closed</b> (since ${escape(String(project.closed).substring(0, 10))}): it takes no more documents, whoever submits them and however. ` +
+      'The documents it has can still be read and searched.</p>'
+    : '<p>This project is <b>open</b>. Closing it stops it taking documents - from the form, the editors, Fetch Summary, the SHL viewer and the API - ' +
+      'whoever submits them. The documents it has stay, and can still be read and searched. It can be opened again.</p>';
+  h += `<form method="post" action="${purl}/settings" class="ips-form">${csrfField(ctx.csrf)}<input type="hidden" name="form" value="state"/>` +
+    `<input type="hidden" name="closed" value="${project.closed ? '0' : '1'}"/>` +
+    `<p><button type="submit" class="btn btn-default">${project.closed ? 'Open the project again' : 'Close the project'}</button></p></form>`;
   h += '<h3>Who may submit</h3>';
   h += '<p>A project with no submission token and no users takes documents from anyone. Otherwise it takes them from whoever has its token, ' +
     'and from the users chosen below: either will do.</p>';
@@ -1027,33 +1104,75 @@ function renderStructure(bundle, now = Date.now()) {
 // ---- the analysis view ----
 
 /** One finding, as a list item. */
-function findingHtml(f) {
+function findingHtml(f, isSection = false) {
+  // what "Only show problems" hides, in a row that is shown for something else
+  const ok = findingOk(f, isSection) ? ' data-ok="1"' : '';
   if (f.url) {
     const what = f.kind === 'modifier' ? 'Modifier extension' : 'Extension';
     // known or not; the definition is on hover
     const def = f.found ? [text(f.title), text(f.description)].filter(Boolean).join(': ') || 'The definition says nothing about it' : '';
     const known = f.found ? `<span class="ips-an-known" title="${escape(def)}">known</span>` : '<i>not known</i>';
-    return `<li class="ips-an-${escape(f.kind)}">${what} <code>${escape(f.url)}</code> on <code>${escape(f.path)}</code>: ${known}</li>`;
+    return `<li class="ips-an-${escape(f.kind)}"${ok}>${what} <code>${escape(f.url)}</code> on <code>${escape(f.path)}</code>: ${known}</li>`;
   }
-  return `<li class="ips-an-${escape(f.kind)}">${escape(f.text)}</li>`;
+  return `<li class="ips-an-${escape(f.kind)}${f.warning ? ' ips-an-warning' : ''}"${ok}>${escape(f.text)}</li>`;
+}
+
+/**
+ * Whether a finding is nothing that needs looking at: All OK, how negation is done, narrative
+ * (but a section needs some), why a section is empty, and extensions the validator knows - an
+ * unknown or modifier extension is a problem. (An analysis made before the emptyReason had a
+ * kind of its own has it as a note.)
+ */
+function findingOk(f, isSection) {
+  return !!f && (f.kind === 'ok' || f.kind === 'negation' || f.kind === 'empty' ||
+    (f.kind === 'note' && typeof f.text === 'string' && f.text.startsWith('Empty: ')) || (f.kind === 'extension' && !!f.found) ||
+    (f.kind === 'narrative' && !(isSection && f.text === 'No narrative')));
 }
 
 /**
  * Whether the analysis found nothing to say about a node: All OK, and nothing else but the
  * narrative - which doesn't matter for a resource, but a section without narrative is a problem -
- * the Composition's negation (unless there's more than one approach: that's attention), and why
+ * the Composition's negation (even a warning that it uses more than one approach), and why
  * a section is empty (its emptyReason).
  */
 function analysisOk(findings, isSection) {
   if (!Array.isArray(findings) || findings.length === 0) {
     return false;
   }
-  // nothing that needs looking at: All OK, how negation is done, narrative (but a section
-  // needs some), and extensions the validator knows - an unknown or modifier extension is a problem
-  // (an analysis made before the emptyReason had a kind of its own has it as a note)
-  return findings.every(f => f && (f.kind === 'ok' || f.kind === 'negation' || f.kind === 'empty' ||
-    (f.kind === 'note' && typeof f.text === 'string' && f.text.startsWith('Empty: ')) || (f.kind === 'extension' && f.found) ||
-    (f.kind === 'narrative' && !(isSection && f.text === 'No narrative'))));
+  return findings.every(f => findingOk(f, isSection));
+}
+
+/**
+ * The documentation page (/documentation/analysis): what the analysis step looks for, where,
+ * and what "Only show problems" counts as a problem (findingOk).
+ */
+function renderAnalysisDocumentation(ctx) {
+  return STYLE + userBar(ctx) + crumbs(ctx, null, 'Documentation') +
+    '<div class="ips-explain"><h3>The analysis of a document</h3><p>A document\'s <i>Analysis</i> view shows what the analysis step found in the document as submitted: in each resource, in the order of the structure view, and in the Composition section by section. ' +
+    'A resource with nothing to say is All OK; a resource shown before is "Analysed at" where it was; references to resources that are not in the document are left out.</p>' +
+    '<table class="table table-sm ips-table" style="max-width: 70em"><tr><th>What</th><th>Where</th><th>Problem?</th></tr>' +
+    [
+      ['Which jurisdiction the document is from, and why (the jurisdiction step)', 'The Composition, first', 'No'],
+      ['<span class="ips-an-error">SNOMED CT codes that do not say which edition they are from, when the jurisdiction of the document is unknown (the International Edition is assumed)</span>', 'The Composition', 'Yes'],
+      ['Extensions, with their definitions from the validator, where it knows them (hover over "known" to see it); textLink is left out', 'Anywhere', 'Only when not known'],
+      ['<span class="ips-an-modifier">Modifier extensions and implicitRules</span>', 'Anywhere', 'Yes'],
+      ['<span class="ips-an-status">Records that are inactive, entered in error, of unknown status, or missing a status they should have</span>', 'Resources', 'Yes'],
+      ['<span class="ips-an-subject">A subject that is not the document\'s, or a focus</span>', 'Resources', 'Yes'],
+      ['<span class="ips-an-attention">Dates in the future where none is expected</span> - not period ends, expiry or due dates, schedules, nor appointments, requests and plans that are not over, or events still to come', 'Anywhere', 'Yes'],
+      ['<span class="ips-an-attention">Clinical dates after the date the resource was recorded</span>', 'Resources', 'Yes'],
+      ['<span class="ips-an-attention">An entry recorded after the document\'s date</span> (the structure view\'s "after document")', 'A section\'s entries', 'Yes'],
+      ['<span class="ips-an-attention">Values given as an extension instead</span> (a data-absent-reason, say)', 'Anywhere', 'Yes'],
+      ['<span class="ips-an-attention">A Patient\'s links; a Composition that is not final</span>', 'Patient, Composition', 'Yes'],
+      ['<span class="ips-an-attention">Entries that nothing in the document refers to</span> (not Provenances)', 'The Composition', 'Yes'],
+      ['<span class="ips-an-attention">An emptyReason that says the section is empty, when the document has entries of its kind that nothing refers to</span>', 'Sections', 'Yes'],
+      ['Why a section is empty (its emptyReason)', 'Sections', 'No'],
+      ['An author other than the container\'s', 'Sections', 'Yes'],
+      ['Whether there is narrative', 'Anywhere', 'Only a section with none'],
+      ['How the document says there is nothing to report (negation): with a section\'s emptyReason (the IPS pattern), with entries whose code says so, like No known allergy (the US Core pattern), or not at all. ' +
+        '<span class="ips-an-negation ips-an-warning">A document that uses more than one is common, and not a problem, but consumers of it need to pay attention to that</span>', 'The Composition', 'No']
+    ].map(([what, where, problem]) => `<tr><td>${what}</td><td>${where}</td><td>${problem}</td></tr>`).join('') +
+    '</table>' +
+    '<p><b>Only show problems</b>, on the view, shows just the problems: the resources and sections that have none are hidden, and so is everything that is not a problem in the ones that are left.</p></div>';
 }
 
 /**
@@ -1067,7 +1186,7 @@ function renderAnalysis(row, options = {}) {
   if (!r || (r.result.status && r.result.status !== 'done') || !isObject(r.result.items)) {
     return sigs + noResultNote(row, 'analysis', 'There is no analysis of this document', options);
   }
-  return sigs + renderAnalysisTable(row, r);
+  return sigs + renderAnalysisTable(row, r, options);
 }
 
 const SIGNATURE_LABELS = { error: 'Error', warning: 'Warning', information: 'Information' };
@@ -1094,7 +1213,7 @@ function renderSignatures(row) {
 }
 
 /** The analysis table (renderAnalysis), from the analysis step's result */
-function renderAnalysisTable(row, r) {
+function renderAnalysisTable(row, r, options = {}) {
   const top = structureTree(row.bundle);
   if (!top) {
     return '<p><i>The document has no Composition.</i></p>';
@@ -1114,7 +1233,8 @@ function renderAnalysisTable(row, r) {
     const idCell = node.id ? escape(node.id) : '';
     const idTitle = node.ref ? ` title="${escape(`Reference: ${node.ref}`)}"` : '';
     // nothing to say (or analysed elsewhere): hidden by "Only show problems"
-    const ok = node.kind === 'seen' || analysisOk(items[node.key], String(node.key || '').startsWith('s:'));
+    const isSection = String(node.key || '').startsWith('s:');
+    const ok = node.kind === 'seen' || analysisOk(items[node.key], isSection);
     const okAttr = ok ? ' data-ok="1"' : '';
     total++;
     if (ok) {
@@ -1127,11 +1247,11 @@ function renderAnalysisTable(row, r) {
       body = `<i>Analysed at ${escape(node.shownAt)}</i>`;
     } else if (Array.isArray(items[node.key])) {
       // the Composition's first bullet: which nation the document is from, and why
-      const nation = node.type === 'Composition' && !nationShown && nationality ? `<li class="ips-an-nation">${escape(nationalityText(nationality))}</li>` : '';
+      const nation = node.type === 'Composition' && !nationShown && nationality ? `<li class="ips-an-nation" data-ok="1">${escape(nationalityText(nationality))}</li>` : '';
       if (node.type === 'Composition') {
         nationShown = true;
       }
-      body = `<ul>${nation}${items[node.key].map(findingHtml).join('')}</ul>`;
+      body = `<ul>${nation}${items[node.key].map(f => findingHtml(f, isSection)).join('')}</ul>`;
     } else {
       body = '<i>Not analysed</i>';
     }
@@ -1139,17 +1259,13 @@ function renderAnalysisTable(row, r) {
   }
   let h = `<p class="ips-small">Analysed ${escape(r.made)}` + (typeof r.result.ms === 'number' ? ` in ${escape(String(r.result.ms))} ms` : '') + '</p>';
   // the choice is remembered in the browser (localStorage); without script, everything shows
-  h += '<style>.ips-an.ips-an-problems tr[data-ok] { display: none; }</style>';
+  // (rows with nothing to look at, and in the rows that are left, the findings that aren't problems)
+  h += '<style>.ips-an.ips-an-problems tr[data-ok], .ips-an.ips-an-problems li[data-ok] { display: none; }</style>';
   h += '<div class="ips-filter mb-2 ips-an-filter" hidden><label><input type="checkbox" id="ips-an-problems"/> Only show problems</label> ' +
     `<span class="ips-small ips-an-count" hidden>Showing ${total - quiet} of ${total}</span></div>`;
   h += '<table class="table table-condensed ips-an"><thead><tr><th>Path</th><th>Type</th><th>Id</th><th>Details</th></tr></thead><tbody>' + rows + '</tbody></table>';
-  h += '<div class="ips-explain"><p class="ips-small">What the analysis step found in each resource of the document as submitted, in the order of the structure view, and in the Composition section by section (the Composition\'s first bullet is which jurisdiction the document is from, and why - the jurisdiction step): ' +
-    'extensions (with their definitions, from the validator, where it knows them; textLink is left out), <span class="ips-an-modifier">modifier extensions and implicitRules</span>, ' +
-    '<span class="ips-an-status">records that are inactive, entered in error, of unknown status, or missing a status they should have</span>, ' +
-    '<span class="ips-an-subject">a subject that is not the document\'s, or a focus</span>, ' +
-    '<span class="ips-an-attention">dates in the future where none is expected (not period ends, expiry or due dates, schedules, nor appointments, requests and plans that are not over, or events still to come), values given as an extension instead (a data-absent-reason, say), a Patient\'s links, a Composition that is not final, and a document that uses more than one approach to negation</span>, ' +
-    'a section\'s emptyReason or an author other than its container\'s, whether there is narrative, and - on the Composition - how the document says there is nothing to report (negation): with a section\'s emptyReason (the IPS pattern), with entries whose code says so, like No known allergy (the US Core pattern), or not at all; and <span class="ips-an-error">SNOMED CT codes that do not say which edition they are from, when the jurisdiction of the document is unknown (the International Edition is assumed)</span>. A resource with nothing else to say is All OK. References to resources that are not in the document are left out. ' +
-    'An extension is known when the validator has its definition (hover over "known" to see it). Only show problems hides what is All OK, or has nothing more to say than known extensions - an unknown extension, or a modifier extension, is a problem; and, for a resource, whether it has narrative doesn\'t matter, but a section without narrative is a problem. Why a section is empty (its emptyReason) is not a problem.</p></div>';
+  h += `<div class="ips-explain"><p class="ips-small">What the analysis step found in each resource of the document as submitted, and in the Composition section by section. ` +
+    `<a href="${escape(options.base || '')}/documentation/analysis">What the analysis looks for, and what counts as a problem</a>.</p></div>`;
   h += `<script>
 (function () {
   var KEY = 'fhirsmith.ips.analysis.problemsOnly';
@@ -1247,47 +1363,204 @@ function codingHtml(c, codeSystemLink) {
   return parts.join(' ');
 }
 
+// the terminology check's verdict, as the status column says it: [word, colour] (white text,
+// each at least 4.5:1 against it)
+// [word, colour, what it means (the first line on hover)]
+const CHECK_STATUS = {
+  in: ['ok', '#1e7e34', ''],
+  international: ['wrong code', '#8a6100', 'Not international - wrong code: a coding is from an international code system, but is not a code for this element'],
+  'not-in': ['not intl', '#c82333', 'Not international - code system: no coding is from an international code system'],
+  'no-codes': ['no codes', '#0b5ed7', 'No codes: the concept has only text'],
+  unknown: ['?', '#6c757d', '']
+};
+
+// what the translate step did, where it did something: [word, colour]
+const TRANSLATION_STATUS = {
+  translated: ['translated', '#6f42c1'],
+  'no-translation': ['no translation', '#c82333'],
+  failed: ['translation failed', '#c82333']
+};
+
+/** The words for a check result, for hover text. */
+function checkWords(check) {
+  return [check.message, check.valueSet ? `Value set: ${check.valueSet}` : '', check.system ? `Code system: ${check.system}` : ''].filter(Boolean).join('\n');
+}
+
 /**
- * The analysis of a concept: the terminology check's verdict from the analysed copy - a
- * green tick (a coding is in an IPS value set), a red cross (none is), or an orange question
- * mark (the server could not say) - with the detail on hover; nothing for an element the
- * IPS doesn't bind, or a document not yet analysed.
+ * The status of a concept: the terminology check's verdict from the analysed copy (after
+ * translation) - ok, wrong code (international, but not a code for the element), not intl
+ * (no coding is international), no codes (only text; blue - not an error), or ? (the server
+ * could not say) - with what it means, the value set and the detail on hover; then what translation did, if it
+ * did anything (translated, no translation, translation failed). Nothing for a document
+ * not yet analysed.
+ *
+ * @param {Object} concept - the CodeableConcept, from the analysed copy
+ * @param {boolean} analysed
+ * @param {Object|null} tr - the translate step's entry for the concept
  */
-function analysisHtml(concept, analysed) {
+function statusHtml(concept, analysed, tr) {
   // verdicts come from the analysed copy only: the master is the submitter's, extensions
   // and all
   const check = analysed ? checkOf(concept) : null;
-  if (!check) {
-    return '';
+  const parts = [];
+  if (check) {
+    const [word, colour, meaning] = CHECK_STATUS[check.result] || [check.result, '#6c757d', ''];
+    // (for no codes, the check's message says no more than the meaning does)
+    let title = [meaning, check.result === 'no-codes' ? '' : checkWords(check)].filter(Boolean).join('\n');
+    // what it was before translation, where translation changed the concept
+    if (tr?.check && tr.outcome === 'translated') {
+      const [before] = CHECK_STATUS[tr.check.result] || [tr.check.result];
+      title += `\nBefore translation: ${before}${tr.check.message ? ` - ${tr.check.message}` : ''}`;
+    }
+    parts.push(`<span class="ips-badge ips-status-${escape(check.result)}" style="background-color: ${colour}" title="${escape(title)}">${escape(word)}</span>`);
   }
-  const symbol = { in: '&#10003;', international: '&#9888;', 'not-in': '&#10007;', unknown: '?' }[check.result];
-  const name = (url) => url.substring(url.lastIndexOf('/') + 1);
-  const title = [check.message, check.valueSet ? `Value set: ${check.valueSet}` : '', check.system ? `Code system: ${check.system}` : ''].filter(Boolean).join('\n');
-  return `<span class="ips-check ips-check-${check.result}" title="${escape(title)}">${symbol}</span>` +
-    (check.valueSet ? ` <span class="ips-small">${escape(name(check.valueSet))}</span>` : check.system ? ` <span class="ips-small">${escape(name(check.system))}</span>` : '');
+  if (tr && TRANSLATION_STATUS[tr.outcome]) {
+    const [word, colour] = TRANSLATION_STATUS[tr.outcome];
+    const into = tr.target ? `Translating into ${tr.target}${tr.ownValueSet ? '' : ' (fallback)'}` : '';
+    parts.push(`<span class="ips-badge ips-status-${escape(tr.outcome)}" style="background-color: ${colour}"${into ? ` title="${escape(into)}"` : ''}>${escape(word)}</span>`);
+  }
+  return parts.join(' ');
 }
 
-function conceptRowFor(c, codeSystemLink, analysed) {
-  return `<tr><td><code>${escape(c.path)}</code></td><td>${conceptHtml(c.concept, codeSystemLink)}</td><td>${analysisHtml(c.concept, analysed)}</td>` +
+/**
+ * The details of what translation did with a concept: its message, and the codings that came
+ * back with their relationships and concept maps. Nothing when it did nothing.
+ */
+function translationDetailHtml(tr, canonicals = null) {
+  if (!tr || !TRANSLATION_STATUS[tr.outcome]) {
+    return '';
+  }
+  let detail = tr.message ? linkCanonicals(tr.message, canonicals) : '';
+  // why each map gave no translation, as the terminology server said
+  if (Array.isArray(tr.notes) && tr.notes.length > 0) {
+    detail += '<ul class="ips-tr-notes">' + tr.notes.map(n => `<li>${linkCanonicals(String(n.text || ''), canonicals)}</li>`).join('') + '</ul>';
+  }
+  if (Array.isArray(tr.added) && tr.added.length > 0) {
+    detail += '<ul>' + tr.added.map(m => `<li>${briefCoding(m.coding)}` + (m.relationship ? ` <i>${escape(m.relationship)}</i>` : '') +
+      (m.conceptMap ? ` from ${canonicals && canonicals.has(m.conceptMap) ? linkCanonicals(m.conceptMap, canonicals) : `<code>${escape(m.conceptMap)}</code>`}` : '') + (m.present ? ' (already in the concept)' : '') + '</li>').join('') + '</ul>';
+  }
+  return detail;
+}
+
+/** A path that wraps cleanly: a break opportunity after each dot. */
+function pathHtml(path) {
+  return escape(path).replace(/\./g, '.<wbr>');
+}
+
+function conceptRowFor(c, codeSystemLink, analysed, tr, canonicals = null) {
+  return `<tr><td><code>${pathHtml(c.path)}</code></td><td>${conceptHtml(c.concept, codeSystemLink)}</td><td>${statusHtml(c.concept, analysed, tr)}</td>` +
+    `<td>${translationDetailHtml(tr, canonicals)}</td>` +
     `<td><button type="button" class="btn btn-default ips-copy" data-json="${escape(JSON.stringify(c.concept))}">Copy</button></td></tr>`;
 }
 
 /**
- * The terminology view: every CodeableConcept in the document, by section and resource.
- * @param {Object} bundle
- * @param {{codeSystemLink?: Function|null}} [ctx]
+ * The translate step's entry for each concept. The step walked the same concepts in the
+ * same order, once each (a resource in two sections, or a concept in two places, is one
+ * entry), so they pair up in turn; if a path doesn't match, the record isn't for this copy
+ * of the document, and the rest go without rather than with the wrong entry.
+ *
+ * @returns {Map<Object, Object>} concept -> entry
+ */
+function translationEntries(t, record) {
+  const map = new Map();
+  const entries = Array.isArray(record?.entries) ? record.entries : [];
+  const concepts = [...t.composition];
+  for (const s of t.sections) {
+    for (const e of s.entries) {
+      concepts.push(...e.concepts);
+    }
+  }
+  const seen = new Set();
+  let i = 0;
+  for (const c of concepts) {
+    if (seen.has(c.concept)) {
+      continue;
+    }
+    seen.add(c.concept);
+    const e = entries[i++];
+    if (!e || e.path !== c.path) {
+      break;
+    }
+    map.set(c.concept, e);
+  }
+  return map;
+}
+
+/**
+ * The summary of the translate step, for the top of the terminology view: when, with which
+ * server, how many concepts it translated, and the SNOMED CT edition unversioned codes were
+ * taken to be; or why there isn't one.
+ */
+function translationSummary(row, canManage) {
+  const r = row?.results?.translate;
+  if (!r) {
+    return '';
+  }
+  if (r.result?.status === 'failed') {
+    return noResultNote(row, 'translate', 'There is no translation record for this document', { canManage });
+  }
+  if ((r.result?.status && r.result.status !== 'done') || !Array.isArray(r.result?.entries)) {
+    return '';
+  }
+  const v = r.result;
+  const counts = v.counts || {};
+  let h = `<p class="ips-small">Translated ${escape(r.made)}` + (v.server ? ` with ${escape(String(v.server))}` : '') +
+    (typeof v.ms === 'number' ? ` in ${escape(String(v.ms))} ms` : '') + '</p>';
+  h += `<p><b>${escape(`${counts.translated || 0} of ${counts.tried || 0} concepts translated (${counts.codings || 0} codings added)`)}` +
+    (counts.failed ? escape(`, ${counts.failed} failed`) : '') + '</b></p>';
+  if (v.defaultEdition && v.defaultEdition.edition) {
+    const d = v.defaultEdition;
+    h += `<p class="ips-small">SNOMED CT codes with no version were translated as codes of the ${editionHtml(d.edition)} - the SNOMED CT edition of the national profile ` +
+      `<code>${escape(`${d.packageId}#${d.version}`)}</code>, for ${escape(d.jurisdiction)}, the jurisdiction the document is from.</p>`;
+  }
+  return h;
+}
+
+/**
+ * The documentation page (/documentation/terminology): what the terminology view lists, what
+ * the statuses mean (CHECK_STATUS, TRANSLATION_STATUS), and how concepts are translated.
+ */
+function renderTerminologyDocumentation(ctx) {
+  const badge = (word, colour) => `<span class="ips-badge" style="background-color: ${colour}">${word}</span>`;
+  return STYLE + userBar(ctx) + crumbs(ctx, null, 'Documentation') +
+    '<div class="ips-explain"><h3>The terminology of a document</h3><p>A document\'s <i>Terminology</i> view lists every CodeableConcept in the document: the Composition\'s own, then each section\'s entries, ' +
+    'sections in the IPS order. Section codes, categories, and the clinical and verification status of conditions and allergies are left out.</p>' +
+    '<p>Status: whether the concept is fit for international exchange, after translation - whether any coding is in the value set this server holds the element to (blank until the document has been processed). What it means, the value set, the detail, and the status before translation are on hover.</p>' +
+    '<ul>' +
+    `<li>${badge(CHECK_STATUS.in[0], CHECK_STATUS.in[1])} a coding is in the element's value set (or, for an element with no value set of its own, a coding is international anyway)</li>` +
+    `<li>${badge(CHECK_STATUS.international[0], CHECK_STATUS.international[1])} not international - wrong code: no coding is in the element's value set, though one is from an international code system (SNOMED CT International, LOINC, or an HL7 terminology)</li>` +
+    `<li>${badge(CHECK_STATUS['not-in'][0], CHECK_STATUS['not-in'][1])} not international - code system: no coding is from an international code system</li>` +
+    `<li>${badge(CHECK_STATUS['no-codes'][0], CHECK_STATUS['no-codes'][1])} the concept has no codes, only text: not an error, but there is nothing to check or translate</li>` +
+    `<li>${badge(CHECK_STATUS.unknown[0], CHECK_STATUS.unknown[1])} the terminology server could not say</li></ul>` +
+    '<p>Before validation, each concept not already in its value set (or, with no value set of its own, already international) is sent to the terminology server to translate into the value set ' +
+    `(<code>ConceptMap/$translate</code>): ${badge('translated', TRANSLATION_STATUS.translated[1])} codings came back, and were added to the concept in the modified copy; ` +
+    `${badge('no translation', TRANSLATION_STATUS['no-translation'][1])} none did; ${badge('translation failed', TRANSLATION_STATUS.failed[1])} the server call failed. ` +
+    'Details: what the server said, and the codings it gave, with the relationship and concept map for each. ' +
+    'In Contents, a coding marked <span class="ips-translated">translated</span> was added by this server; the server, concept map and relationship are on hover.</p>' +
+    '<p><b>Only concepts with a problem</b>, on the view, leaves out the concepts that are ok, and those with no codes.</p></div>';
+}
+
+/**
+ * The terminology view: every CodeableConcept in the document, by section and resource,
+ * with its status - the terminology check's verdict, and what translation did - and the
+ * details of any translation.
+ * @param {Object} bundle - the analysed copy, if there is one
+ * @param {{codeSystemLink?: Function|null, analysed?: boolean, row?: Object, problemsOnly?: boolean, docUrl?: string, canManage?: boolean, structures?: Object}} [ctx]
+ *   structures: the R4 StructureDefinitions, which say which elements are CodeableConcepts
  */
 function renderTerminology(bundle, ctx = {}) {
-  const t = terminologyOf(bundle);
+  const t = terminologyOf(bundle, ctx.structures || null);
   const link = ctx.codeSystemLink || null;
-  const conceptRow = (c) => conceptRowFor(c, link, !!ctx.analysed);
+  // the translate step's record belongs with the analysed copy it wrote to
+  const translations = ctx.analysed ? translationEntries(t, ctx.row?.results?.translate?.result) : new Map();
+  const conceptRow = (c) => conceptRowFor(c, link, !!ctx.analysed, translations.get(c.concept) || null, ctx.canonicals || null);
   // "problems only": just the concepts whose check found something wrong (not in a value
-  // set, or undeterminable); the rest, and the section and resource headings left with
-  // nothing under them, are hidden
+  // set, or undeterminable); the rest - ok, and no codes, which is not an error - and the
+  // section and resource headings left with nothing under them, are hidden
   const problemsOnly = !!ctx.problemsOnly && !!ctx.analysed;
   const isProblem = (c) => {
     const check = checkOf(c.concept);
-    return !!check && check.result !== 'in';
+    return !!check && check.result !== 'in' && check.result !== 'no-codes';
   };
   const shown = (concepts) => (problemsOnly ? concepts.filter(isProblem) : concepts);
   let total = t.composition.length;
@@ -1298,51 +1571,43 @@ function renderTerminology(bundle, ctx = {}) {
       kept += shown(e.concepts).length;
     }
   }
-  // the explanation goes at the bottom of the page; the filter stays at the top
-  const explanation = '<p class="ips-small">Every CodeableConcept in the document: the Composition\'s own, then each section\'s entries, ' +
-    'sections in the IPS order. Section codes, categories, and the clinical and verification status of conditions and allergies are left out. ' +
-    'Analysis: whether any coding is in the value set this server holds the element to for international exchange - ' +
-    '<span class="ips-check ips-check-in">&#10003;</span> yes (or, for an element with no value set of its own, the coding is international anyway); ' +
-    '<span class="ips-check ips-check-international">&#9888;</span> no, but a coding is international (SNOMED CT International, LOINC, or an HL7 terminology); ' +
-    '<span class="ips-check ips-check-not-in">&#10007;</span> no coding is; ' +
-    '<span class="ips-check ips-check-unknown">?</span> the terminology server could not say' +
-    (ctx.analysed ? '' : '; blank until the document has been processed') + '. The value set, or the code system, is named beside the mark, in full on hover. ' +
-    'A coding marked <span class="ips-translated">translated</span> was added by this server, translating the concept into the value set; the server, concept map and relationship are on hover.</p>';
-  let h = '';
+  let h = ctx.analysed ? translationSummary(ctx.row, ctx.canManage) : '';
   if (ctx.analysed) {
     h += `<form method="get" action="${escape(ctx.docUrl || '')}" class="ips-filter mb-2"><input type="hidden" name="view" value="terminology"/>` +
       `<label><input type="checkbox" name="problems" value="1"${problemsOnly ? ' checked' : ''} onchange="this.form.submit()"/> Only concepts with a problem</label>` +
       '<noscript><button type="submit" class="btn btn-default ips-btn">Apply</button></noscript>' +
       (problemsOnly ? `<span class="ips-small">Showing ${kept} of ${total} concepts</span>` : '') + '</form>';
   }
-  h += '<table class="table table-sm table-bordered ips-table ips-term"><tr><th style="width: 30%">Element</th><th>Contents</th><th style="width: 25%">Analysis</th><th></th></tr>';
+  h += '<table class="table table-sm table-bordered ips-table ips-term"><tr><th style="width: 22%">Path</th><th>Contents</th><th style="width: 12%">Status</th><th style="width: 28%">Details</th><th></th></tr>';
   const compositionRows = shown(t.composition);
   if (!problemsOnly || compositionRows.length > 0) {
-    h += '<tr><th colspan="4" class="ips-section">Composition</th></tr>';
-    h += t.composition.length === 0 ? '<tr><td colspan="4"><i>No CodeableConcepts</i></td></tr>' : compositionRows.map(conceptRow).join('');
+    h += '<tr><th colspan="5" class="ips-section">Composition</th></tr>';
+    h += t.composition.length === 0 ? '<tr><td colspan="5"><i>No CodeableConcepts</i></td></tr>' : compositionRows.map(conceptRow).join('');
   }
   for (const s of t.sections) {
     const entries = problemsOnly ? s.entries.filter(e => shown(e.concepts).length > 0) : s.entries;
     if (problemsOnly && entries.length === 0) {
       continue;
     }
-    h += `<tr><th colspan="4" class="ips-section">${escape(s.title)}${s.known ? '' : ' <small>(not an IPS section)</small>'}</th></tr>`;
+    h += `<tr><th colspan="5" class="ips-section">${escape(s.title)}${s.known ? '' : ' <small>(not an IPS section)</small>'}</th></tr>`;
     if (s.entries.length === 0) {
-      h += '<tr><td colspan="4"><i>No entries</i></td></tr>';
+      h += '<tr><td colspan="5"><i>No entries</i></td></tr>';
     }
     for (const e of entries) {
-      h += `<tr><th colspan="4" class="ips-resource">${escape(e.label)}${e.resolved ? '' : ' - <b>not found in the document</b>'}</th></tr>`;
+      h += `<tr><th colspan="5" class="ips-resource">${escape(e.label)}${e.resolved ? '' : ' - <b>not found in the document</b>'}</th></tr>`;
       if (e.resolved && e.concepts.length === 0) {
-        h += '<tr><td colspan="4"><i>No CodeableConcepts</i></td></tr>';
+        h += '<tr><td colspan="5"><i>No CodeableConcepts</i></td></tr>';
       }
       h += shown(e.concepts).map(conceptRow).join('');
     }
   }
   if (problemsOnly && kept === 0) {
-    h += '<tr><td colspan="4"><i>No problems: every checked concept is in a value set the IPS prefers.</i></td></tr>';
+    h += '<tr><td colspan="5"><i>No problems: every checked concept is in a value set the IPS prefers.</i></td></tr>';
   }
   h += '</table>';
-  h += `<div class="ips-explain">${explanation}</div>`;
+  h += '<div class="ips-explain"><p class="ips-small">Every CodeableConcept in the document, by section and resource, with whether it is fit for international exchange (Status, after translation' +
+    (ctx.analysed ? '' : '; blank until the document has been processed') + ') and what translation did; more is on hover. ' +
+    `<a href="${escape(ctx.base || '')}/documentation/terminology">What the statuses mean, and how concepts are checked and translated</a>.</p></div>`;
   h += `<script>
 document.querySelectorAll('.ips-copy').forEach(function (b) {
   b.addEventListener('click', function () {
@@ -1371,6 +1636,57 @@ function issueWhere(i) {
     return e;
   }
   return Array.isArray(i.location) ? i.location.filter(x => typeof x === 'string') : [];
+}
+
+/** A canonical on its own: a link to its definition when it was found, else as code. */
+function canonicalHtml(url, canonicals) {
+  return canonicals && canonicals.has(url) ? linkCanonicals(url, canonicals) : `<code>${escape(url)}</code>`;
+}
+
+/**
+ * The texts a view shows that can have canonicals in them, for the module to look up before
+ * the page is made (ips.js resolveCanonicals): the validation view's profiles and messages,
+ * the national profile's (np, the one shown), and the translate step's messages and concept
+ * maps for the terminology view.
+ * @param {Object} row - with .results
+ * @param {string} view
+ * @param {string} [np] - the national profile shown, by its index
+ * @returns {string[]}
+ */
+function canonicalTextsFor(row, view, np) {
+  const out = [];
+  const issues = (outcome) => (Array.isArray(outcome?.issue) ? outcome.issue : []).filter(isObject).map(issueMessage);
+  if (view === 'validation') {
+    const v = row.results?.validation?.result;
+    if (v) {
+      out.push(...(Array.isArray(v.profiles) ? v.profiles : []), ...issues(v.outcome));
+    }
+  } else if (view === 'national') {
+    const list = row.results?.national?.result?.profiles;
+    const p = Array.isArray(list) && typeof np === 'string' && /^\d{1,4}$/.test(np) ? list[parseInt(np, 10)] : null;
+    if (isObject(p)) {
+      out.push(text(p.url), ...issues(p.outcome));
+    }
+  } else if (view === 'terminology') {
+    for (const e of Array.isArray(row.results?.translate?.result?.entries) ? row.results.translate.result.entries : []) {
+      if (isObject(e)) {
+        out.push(text(e.message), ...(Array.isArray(e.added) ? e.added : []).map(m => text(m?.conceptMap)), ...(Array.isArray(e.notes) ? e.notes : []).map(n => text(n?.text)));
+      }
+    }
+  }
+  return out.filter(Boolean);
+}
+
+/**
+ * One of the module's own value sets or code systems (ips/valuesets/), for the links from
+ * the views: what it is, and the resource.
+ */
+function renderOwnTerminologyResource(type, r) {
+  const rows = [['URL', r.url], ['Version', r.version], ['Status', r.status], ['Description', r.description]].filter(([, v]) => text(v));
+  return `<h2>${escape(r.title || r.name || r.id)}</h2>` +
+    `<p class="ips-small">A ${escape(type)} this server's IPS module uses for its terminology checks.</p>` +
+    '<table class="table table-sm ips-table">' + rows.map(([k, v]) => `<tr><th>${k}</th><td>${escape(text(v))}</td></tr>`).join('') + '</table>' +
+    `<pre class="ips-json">${escape(JSON.stringify(r, null, 2))}</pre>`;
 }
 
 /** The validator's message for an issue: details.text, else diagnostics. */
@@ -1445,67 +1761,12 @@ function renderProfileChecks(row, options = {}) {
   return h;
 }
 
-// what the translate step's outcomes mean on the page: [label, colour]
-const TRANSLATION_OUTCOMES = {
-  translated: ['Translated', '#1e7e34'],
-  'no-translation': ['No translation', '#c82333'],
-  failed: ['Failed', '#c82333'],
-  'not-needed': ['Not needed', '#6c757d'],
-  'not-checked': ['Not checked', '#a35200'],
-  'no-codings': ['No codings', '#6c757d']
-};
-
 /** A coding, briefly: system|code "display". */
 function briefCoding(c) {
   // the version too (for SNOMED CT, the edition): the same code in two editions is two codings
   const v = describeVersion(c.version);
   const ver = v.text ? ` <small title="${escape(v.title ? `${v.title} (${c.version})` : c.version)}">[${escape(v.text)}]</small>` : '';
   return `<code>${escape(`${systemName(c.system) || c.system || ''}|${c.code}`)}</code>${ver}` + (typeof c.display === 'string' && c.display ? ` "${escape(c.display)}"` : '');
-}
-
-/**
- * The translation view: what the translate step did with each CodeableConcept - left it
- * (already in its value set, or the check could not say), translated it (the codings that
- * came back, with their concept maps and relationships), or found no translation.
- * @param {Object} row - from store.read(), with .results.translate or not
- */
-function renderTranslation(row, options = {}) {
-  const r = row.results?.translate;
-  if (!r || (r.result.status && r.result.status !== 'done') || !Array.isArray(r.result.entries)) {
-    return noResultNote(row, 'translate', 'There is no translation record for this document', options);
-  }
-  const v = r.result;
-  const counts = v.counts || {};
-  let h = `<p class="ips-small">Translated ${escape(r.made)}` + (v.server ? ` with ${escape(String(v.server))}` : '') +
-    (typeof v.ms === 'number' ? ` in ${escape(String(v.ms))} ms` : '') + '</p>';
-  h += `<p><b>${escape(`${counts.translated || 0} of ${counts.tried || 0} concepts translated (${counts.codings || 0} codings added)`)}` +
-    (counts.failed ? escape(`, ${counts.failed} failed`) : '') + '</b></p>';
-  if (v.defaultEdition && v.defaultEdition.edition) {
-    const d = v.defaultEdition;
-    h += `<p class="ips-small">SNOMED CT codes with no version were translated as codes of the ${editionHtml(d.edition)} - the SNOMED CT edition of the national profile ` +
-      `<code>${escape(`${d.packageId}#${d.version}`)}</code>, for ${escape(d.jurisdiction)}, the jurisdiction the document is from.</p>`;
-  }
-  h += '<table class="table table-sm table-striped ips-table"><tr><th>Element</th><th>Codings</th><th>Value set</th><th>Outcome</th><th>Detail</th></tr>';
-  for (const e of v.entries) {
-    const [label, colour] = TRANSLATION_OUTCOMES[e.outcome] || [e.outcome || '?', '#6c757d'];
-    const codings = (Array.isArray(e.codings) ? e.codings : []).map(c => `<li>${briefCoding(c)}</li>`);
-    if (e.text) {
-      codings.unshift(`<li>Text: ${escape(e.text)}</li>`);
-    }
-    let detail = e.message ? escape(e.message) : '';
-    if (Array.isArray(e.added) && e.added.length > 0) {
-      detail += '<ul>' + e.added.map(m => `<li>${briefCoding(m.coding)}` + (m.relationship ? ` <i>${escape(m.relationship)}</i>` : '') +
-        (m.conceptMap ? ` from <code>${escape(m.conceptMap)}</code>` : '') + (m.present ? ' (already in the concept)' : '') + '</li>').join('') + '</ul>';
-    }
-    h += `<tr><td><code>${escape(e.path || '')}</code></td><td>${codings.length ? `<ul>${codings.join('')}</ul>` : '<i>(empty)</i>'}</td>` +
-      `<td><span title="${escape(e.target || '')}">${escape(e.target ? e.target.substring(e.target.lastIndexOf('/') + 1) : '')}</span>${e.ownValueSet ? '' : ' <small>(fallback)</small>'}</td>` +
-      `<td><span class="ips-badge" style="background-color: ${colour}">${escape(label)}</span></td><td>${detail}</td></tr>`;
-  }
-  h += '</table>';
-  h += '<div class="ips-explain"><p class="ips-small">What the translate step did with each CodeableConcept, before validation: a concept already in the value set this server holds its element to ' +
-    '(or, with no value set of its own, already international) needs no translation; one the terminology server could not check is left alone; the rest are sent to the server to translate into the value set ' +
-    '(<code>ConceptMap/$translate</code>), and the codings that come back are added to the concept in the analysed copy, with the concept map and relationship the server gave for each.</p></div>';
-  return h;
 }
 
 /**
@@ -1670,7 +1931,8 @@ function renderPatientComments(row, ctx) {
   h += '<div class="ips-explain"><p class="ips-small">The patient\'s own comments on the document - where they take issue with its content, such as a diagnosis in the problems section ' +
     '(these are notoriously unreliable). The patient may be right or wrong: the comment is what they say, not a correction. ' +
     'There is one comment per document, written in markdown; it is kept apart from the document, which is not changed, and processing the document again leaves it alone. ' +
-    'Everyone can see it; anyone logged in can change it.</p></div>';
+    'Everyone can see it; anyone logged in can change it. ' +
+    'Patient comments are not signed when the document is signed: when a signed copy includes them, they are added after signing, so the signature does not cover them.</p></div>';
   return h;
 }
 
@@ -1703,7 +1965,7 @@ function validationOutcome(made, v, options = {}) {
   const counts = v.counts || {};
   let h = `<p class="ips-small">Validated ${escape(made)}` +
     (v.validatorVersion ? ` with validator ${escape(String(v.validatorVersion))}` : '') +
-    (Array.isArray(v.profiles) && v.profiles.length ? ` against ${v.profiles.map(p => `<code>${escape(p)}</code>`).join(', ')}` : '') +
+    (Array.isArray(v.profiles) && v.profiles.length ? ` against ${v.profiles.map(p => canonicalHtml(p, options.canonicals)).join(', ')}` : '') +
     (typeof v.ms === 'number' ? ` in ${escape(String(v.ms))} ms` : '') + '</p>';
   h += `<p><b>${escape(issueSummary(counts))}</b></p>`;
   const all = Array.isArray(v.outcome?.issue) ? v.outcome.issue.filter(isObject) : [];
@@ -1732,7 +1994,7 @@ function validationOutcome(made, v, options = {}) {
     const sev = text(i.severity);
     h += `<tr><td><span class="ips-badge" style="background-color: ${SEVERITY_COLOURS[sev] || '#495057'}" title="${escape(sev)}">${escape(text(i.code) || sev)}</span></td>` +
       `<td class="ips-path">${issueWhere(i).map(w => `<code>${escape(w).replace(/([./-])/g, '$1<wbr/>')}</code>`).join('<br/>')}</td>` +
-      `<td>${escape(issueMessage(i))}</td></tr>`;
+      `<td>${linkCanonicals(issueMessage(i), options.canonicals || null)}</td></tr>`;
   }
   h += '</table>';
   // the raw OperationOutcome, behind a button
@@ -1789,7 +2051,7 @@ function renderNational(row, options = {}) {
   if (p) {
     const [label, colour] = outcome(p);
     let h = `<p class="ips-small"><a href="${docUrl}?view=national">National profiles</a> &raquo; ${escape(`${p.packageId}#${p.version}`)}</p>`;
-    h += `<p>${jurisdictionHtml(p.jurisdiction)}: <code>${escape(p.url)}</code> (${escape(`${p.packageId}#${p.version}`)}): <span class="ips-badge" style="background: ${colour}">${escape(label)}</span></p>`;
+    h += `<p>${jurisdictionHtml(p.jurisdiction)}: ${canonicalHtml(p.url, options.canonicals)} (${escape(`${p.packageId}#${p.version}`)}): <span class="ips-badge" style="background: ${colour}">${escape(label)}</span></p>`;
     if (p.pass === null || p.pass === undefined) {
       return h + `<p><i>The document could not be validated against this profile${options.canManage && p.error ? `: ${escape(p.error)}` : ' (the reason is shown to the project\'s managers)'}.</i></p>`;
     }
@@ -1990,7 +2252,7 @@ function renderPatient(project, p, docs, ctx) {
   h += '<h4>Documents</h4>';
   h += '<table class="table table-sm table-striped ips-table"><tr><th>Document</th><th>Received</th><th>Title</th><th>Date</th><th>Matched</th></tr>';
   for (const d of docs) {
-    h += `<tr><td><a href="${purl}/Bundle/${d.id}">${d.id}</a></td><td>${escape(d.received)}</td><td>${escape(d.comp_title || '')}</td><td>${escape(d.comp_date || '')}</td>` +
+    h += `<tr class="ips-row-link" data-href="${purl}/Bundle/${d.id}"><td><a href="${purl}/Bundle/${d.id}">${d.id}</a></td><td>${escape(d.received)}</td><td>${escape(d.comp_title || '')}</td><td>${escape(d.comp_date || '')}</td>` +
       `<td>${escape(d.match ? (MATCH_WORDS[d.match.method] || d.match.method) : '')}${d.match && d.match.method === 'new' && d.match.detail !== 'Not seen before' ? `<br/><span class="ips-small">${escape(d.match.detail)}</span>` : ''}</td></tr>`;
   }
   return h + '</table>';
@@ -2462,6 +2724,12 @@ const TRACE_LEVELS = {
 };
 
 const VIEWER_STYLE = `<style>
+  .ips-qr { margin-top: 18px; }
+  /* the file input is there for the keyboard, but only its label shows */
+  .ips-qr-file { position: relative; margin-bottom: 0; overflow: hidden; }
+  .ips-qr-file input { position: absolute; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; }
+  .ips-qr-file:focus-within { outline: 2px solid #0b5ed7; outline-offset: 1px; }
+  .ips-qr-live video { width: 100%; max-width: 480px; background: #000; border-radius: 4px; margin-bottom: 6px; }
   .ips-trace td { vertical-align: top; }
   .ips-trace .ips-tr-ms { white-space: nowrap; color: #6c757d; text-align: right; font-size: 85%; }
   .ips-trace .ips-tr-ok { color: #2e7d32; }
@@ -2496,10 +2764,22 @@ function renderViewerStart(ctx, message) {
     '<p><label for="ips-viewer-passcode">Passcode</label> <input type="password" id="ips-viewer-passcode" name="passcode" autocomplete="off"/> ' +
     '<span class="ips-small">(only for a link that needs one - flag P; you will be asked if it does)</span></p>' +
     '<button type="submit" class="btn btn-primary">Open</button> <span class="ips-small ips-viewer-opening" hidden>Opening the link...</span></form>';
-  h += `<div class="ips-explain"><p class="ips-small">To make this the viewer for an SHL, put <code>${escape(ctx.viewerUrl)}</code> in front of the <code>shlink:/...</code>. ` +
+  // reading the link from a QR code (qr-scan.js): shown by the script, so not without it
+  if (ctx.qrScript && ctx.zxing) {
+    h += `<div id="ips-qr" class="ips-qr" data-zxing="${escape(ctx.zxing)}" hidden><h4>Or read it from a QR code</h4>` +
+      '<p><button type="button" class="btn btn-default ips-qr-scan">Scan a QR code with the camera</button> ' +
+      '<label class="btn btn-default ips-qr-file">Choose a picture of a QR code <input type="file" accept="image/*"/></label> ' +
+      '<span class="ips-small">or paste a picture of one (a screenshot, say), or drop one on this page</span></p>' +
+      '<div class="ips-qr-live" hidden><video playsinline muted></video><br/><button type="button" class="btn btn-default ips-qr-stop">Stop the camera</button></div>' +
+      '<p class="ips-qr-status ips-small" role="status" aria-live="polite"></p></div>' +
+      `<script src="${escape(ctx.qrScript)}" defer></script>`;
+  }
+  h += `<div class="ips-explain"><p class="ips-small">To make this the viewer for an SHL, put <code>${escape(ctx.viewerUrl)}</code> in front of the <code>shlink:/...</code> ` +
+    `(<a href="${escape(ctx.base)}/documentation/shl">more about using this server as your viewer</a>). ` +
     'The link is opened on the server, not in the browser: the SHL server does not need to allow cross-origin requests (the log says whether it does). ' +
     'Only FHIR JSON files are supported (not SMART Health Cards), and only an IPS document - a document Bundle whose Composition type is LOINC 60591-5 - can be added to a project. ' +
-    'A VHL\'s signature is checked when this server has the issuer\'s certificate.</p></div>';
+    'A VHL\'s signature is checked when this server has the issuer\'s certificate. ' +
+    'A QR code is read in the browser - the camera\'s picture, or the picture chosen, is not sent to this server - and only the link it holds is.</p></div>';
   h += `<script>
 (function () {
   var hash = window.location.hash ? window.location.hash.substring(1) : '';
@@ -2606,6 +2886,200 @@ function renderView(view, ctx, message) {
   h += '<div class="ips-explain"><p class="ips-small">Each step the viewer took to retrieve the document: the link decoded, each request and what came back (headers and body - open the details), ' +
     'the key, the decryption, and what the content is. The narrative is the document\'s own, as submitted. ' +
     `<a href="${base}/view">Open another link</a>.</p></div>`;
+  return h;
+}
+
+// ---- Fetch Summary ------------------------------------------------------------------------
+
+const FETCH_STYLE = `<style>
+  .ips-fetch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 4px 12px; margin: 6px 0 10px 0; }
+  .ips-fetch-grid label { display: block; font-size: 85%; margin: 0; color: #495057; }
+  .ips-fetch-grid input { width: 100%; padding: 2px 6px; font-size: 90%; }
+  .ips-fetch-servers li { margin: 2px 0; }
+  .ips-fetch-row form { display: inline; margin: 0; }
+</style>`;
+
+/** A search parameter's hint, by its type. */
+const SEARCH_HINTS = { date: 'e.g. 1970-05-06, ge1970', token: 'code, or system|code', reference: 'Type/id', quantity: 'e.g. gt5', number: 'e.g. 5' };
+
+/** The trace of the requests made, behind a disclosure. */
+function fetchTraceHtml(trace, open) {
+  return `<details${open ? ' open' : ''}><summary class="btn btn-default ips-btn">The requests made</summary>${traceHtml(trace?.entries)}</details>`;
+}
+
+/**
+ * Fetch Summary, the start: choose one of the servers the configuration lists, or give the
+ * base URL of another.
+ * @param {Object} project
+ * @param {{base: string, servers: Array<{name: string, url: string}>}} ctx
+ */
+function renderFetchStart(project, ctx, message) {
+  const purl = projectUrl(ctx, project);
+  let h = STYLE + FETCH_STYLE + userBar(ctx) + crumbs(ctx, project, 'Fetch a summary') + alert(message, 'danger');
+  h += '<p>Get a patient\'s International Patient Summary from another FHIR server, with the IPS <code>$summary</code> operation: ' +
+    'choose the server, search it for the patient, fetch their summary, and then add it to this project if you want to.</p>';
+  h += `<form method="post" action="${purl}/fetch" class="ips-form">`;
+  const servers = ctx.servers || [];
+  if (servers.length > 0) {
+    h += '<label>A server</label><ul class="ips-fetch-servers list-unstyled">' + servers.map((s, i) =>
+      `<li><input type="radio" name="server" id="srv-${i}" value="${escape(s.url)}"${i === 0 ? ' required' : ''}/> <label for="srv-${i}" style="display: inline"><b>${escape(s.name)}</b> <code>${escape(s.url)}</code>` +
+      `${s.hasCredentials ? ' <span class="ips-small">(this server has credentials for it)</span>' : ''}</label></li>`).join('') + '</ul>';
+    h += '<label for="url">Or another server\'s base URL</label>';
+  } else {
+    h += '<label for="url">The server\'s base URL</label>';
+  }
+  h += `<input type="url" id="url" name="url" placeholder="https://example.org/fhir" style="width: 100%"/>`;
+  h += '<fieldset style="margin-top: 10px"><legend style="font-size: 1em; font-weight: bold">Credentials (if the server needs them)</legend>' +
+    '<label for="bearer">A bearer token</label>' +
+    '<input type="password" id="bearer" name="bearer" autocomplete="off" style="width: 100%"/>' +
+    '<div class="ips-small">Sent as <code>Authorization: Bearer ...</code></div>' +
+    '<label for="username" style="margin-top: 8px">Or a user name and password (Basic authentication)</label>' +
+    '<div style="display: flex; gap: 8px">' +
+    '<input type="text" id="username" name="username" autocomplete="off" placeholder="user name" style="flex: 1"/>' +
+    '<input type="password" id="password" name="password" autocomplete="new-password" placeholder="password" style="flex: 1"/></div>' +
+    '<div class="ips-small">Sent as <code>Authorization: Basic ...</code></div>' +
+    '<div class="ips-small" style="margin-top: 6px">Either is sent only to that server, in place of any credentials this server has for it. ' +
+    `They are kept, encrypted, for ${escape(String(ctx.keepMinutes || 60))} minutes, while you search and fetch, and are not shown in the requests made.</div></fieldset>`;
+  h += '<p style="margin-top: 10px"><button type="submit" class="btn btn-primary">Next</button></p></form>';
+  if (servers.length > 0) {
+    // a server chosen from the list wins; the URL box is only for one that isn't there
+    h += `<script>
+(function () {
+  var url = document.getElementById('url');
+  var radios = document.querySelectorAll('input[name=server]');
+  url.addEventListener('input', function () {
+    for (var i = 0; i < radios.length; i++) { radios[i].required = !url.value; if (url.value) { radios[i].checked = false; } }
+  });
+})();
+</script>`;
+  }
+  h += '<div class="ips-explain"><p class="ips-small">The requests are made by this server, not your browser, so a server that doesn\'t allow cross-origin requests can be used. ' +
+    'A server not in the list must use https, and must not be on a private network.</p></div>';
+  return h;
+}
+
+/**
+ * Fetch Summary, a server chosen: what its CapabilityStatement says, the search form it
+ * makes (its Patient search parameters, the common ones first), the patients found, and
+ * fetching a summary - by a patient found, or by an identifier.
+ * @param {Object} project
+ * @param {Object} ctx - with query (the request's)
+ * @param {{base: string, capability: Object|null, search: Array, result: Object|null, error: string|null, trace: Object, profile: string}} state
+ */
+function renderFetchSearch(project, ctx, state) {
+  const purl = projectUrl(ctx, project);
+  const q = ctx.query || {};
+  const cap = state.capability;
+  let h = STYLE + FETCH_STYLE + VIEWER_STYLE + userBar(ctx) + crumbs(ctx, project, 'Fetch a summary');
+  h += `<p><a href="${purl}/fetch">Server</a>: <code>${escape(state.base)}</code>` + (state.credentials ? ` (with ${escape(state.credentials)})` : '') +
+    (cap ? ` - ${escape(cap.software || 'software not named')}, FHIR ${escape(cap.fhirVersion || '(version not given)')}` : '') + '</p>';
+  if (!cap) {
+    h += `<div class="alert alert-danger">${escape(state.error || 'The server\'s CapabilityStatement could not be read')}</div>`;
+    return h + fetchTraceHtml(state.trace, true);
+  }
+  const notes = [];
+  if (!cap.patient) {
+    notes.push('The CapabilityStatement doesn\'t list Patient: the search may not work');
+  } else if (!cap.search) {
+    notes.push('The CapabilityStatement doesn\'t say the server can search for patients: the search may not work');
+  }
+  if (!cap.declaredParams) {
+    notes.push('It names no Patient search parameters: these are the usual ones');
+  }
+  if (!cap.summary.declared) {
+    notes.push('It doesn\'t declare $summary: fetching the summary may not work');
+  }
+  if (notes.length) {
+    h += `<div class="alert alert-warning">${notes.map(escape).join('. ')}.</div>`;
+  }
+  const hidden = state.ctx ? `<input type="hidden" name="ctx" value="${escape(state.ctx)}"/>` : `<input type="hidden" name="server" value="${escape(state.base)}"/>`;
+  h += `<form method="get" action="${purl}/fetch/search">${hidden}<div class="ips-fetch-grid">` + cap.params.map(p => {
+    const v = typeof q[`p.${p.name}`] === 'string' ? q[`p.${p.name}`] : '';
+    const id = `p-${p.name.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+    return `<div><label for="${escape(id)}" title="${escape(p.documentation || p.type)}">${escape(p.name)}</label>` +
+      `<input type="text" id="${escape(id)}" name="p.${escape(p.name)}" value="${escape(v)}" placeholder="${escape(SEARCH_HINTS[p.type] || '')}"/></div>`;
+  }).join('') + '</div>' +
+    `<label for="profile" class="ips-small">Profile for the summary (optional: the server's default otherwise)</label> ` +
+    `<input type="text" id="profile" name="profile" value="${escape(state.profile)}" placeholder="http://hl7.org/fhir/uv/ips/StructureDefinition/Composition-uv-ips" style="width: 50%"/> ` +
+    '<button type="submit" class="btn btn-primary">Search</button></form>';
+  if (state.error) {
+    h += `<div class="alert alert-danger">${escape(state.error)}</div>`;
+  }
+  const fetchForm = (fields, label) => `<form method="post" action="${purl}/fetch/summary">${csrfField(ctx.csrf)}${hidden}` +
+    `<input type="hidden" name="profile" value="${escape(state.profile)}"/>${fields}<button type="submit" class="btn btn-default ips-btn">${label}</button></form>`;
+  if (state.result) {
+    const ps = state.result.patients;
+    h += `<p><b>${ps.length === 0 ? 'No patients found' : `${ps.length} patient${ps.length === 1 ? '' : 's'}`}</b>` +
+      (state.result.total !== null && state.result.total > ps.length ? ` of ${state.result.total}` : '') +
+      (state.result.more ? ' - there are more: narrow the search' : '') + '</p>';
+    if (ps.length) {
+      h += '<table class="table table-sm ips-table"><tr><th>Name</th><th>Gender</th><th>Born</th><th>Identifiers</th><th>Id</th><th></th></tr>' + ps.map(p =>
+        `<tr class="ips-fetch-row"><td>${escape(p.name || '(no name)')}</td><td>${escape(p.gender)}</td><td>${escape(p.birthDate)}</td>` +
+        `<td>${p.identifiers.map(i => `<code title="${escape(i.system)}">${escape(i.value)}</code>`).join(' ')}</td><td><code>${escape(p.id)}</code></td>` +
+        `<td>${fetchForm(`<input type="hidden" name="id" value="${escape(p.id)}"/>`, 'Fetch summary')}</td></tr>`).join('') + '</table>';
+    }
+  }
+  h += '<p class="ips-small" style="margin-top: 12px">Or fetch the summary of the patient with an identifier (<code>Patient/$summary?identifier=</code>, which servers may support):</p>' +
+    fetchForm('<input type="text" name="identifier" required placeholder="system|value" style="width: 40%; margin-right: 6px"/>', 'Fetch summary');
+  h += fetchTraceHtml(state.trace, !!state.error);
+  return h;
+}
+
+/**
+ * Fetch Summary, a summary fetched: the document (its narrative), adding it to the project,
+ * and the requests made.
+ * @param {Object} project
+ * @param {Object} view - from store.readView(): token, created, expires, link, result
+ * @param {{offer: Object, duplicates: Array, keepMinutes: number}} ctx
+ */
+function renderFetched(project, view, ctx, message) {
+  const purl = projectUrl(ctx, project);
+  const r = view.result;
+  let h = STYLE + VIEWER_STYLE + userBar(ctx) + crumbs(ctx, project, 'Fetched summary');
+  h += `<p>From <a href="${purl}/fetch/search?${r.ctx ? `ctx=${encodeURIComponent(r.ctx)}` : `server=${encodeURIComponent(r.server)}`}"><code>${escape(r.server)}</code></a>` +
+    `${r.token ? ' (with a token)' : ''}: ` +
+    `${escape(r.who?.id ? `Patient/${r.who.id}` : `identifier ${r.who?.identifier || ''}`)}` +
+    ` &nbsp;|&nbsp; fetched ${escape(view.created)}; this page is kept until ${escape(view.expires)}</p>`;
+  if (message) {
+    h += `<div class="alert alert-danger">${escape(message)}</div>`;
+  }
+  if (r.state === 'failed') {
+    h += `<div class="alert alert-danger">The summary could not be fetched: ${escape(r.message || 'see the requests below')}</div>`;
+  }
+  const d = (r.documents || [])[0];
+  if (d) {
+    const s = summaryOf(d.bundle);
+    h += '<div class="ips-view-doc">';
+    h += `<div class="ips-patient"><b>${escape(s.patient_name || '(no name)')}</b>` + (s.patient_gender ? `, ${escape(s.patient_gender)}` : '') +
+      (s.patient_birth ? `, born ${escape(s.patient_birth)}` : '') + '</div>';
+    h += '<div class="ips-facts">' + (s.comp_title ? `${escape(s.comp_title)} &nbsp;|&nbsp; ` : '') + (s.comp_date ? `Document date ${escape(s.comp_date)} &nbsp;|&nbsp; ` : '') +
+      `${(d.bundle.entry || []).length} entries</div>`;
+    for (const a of r.added || []) {
+      h += `<div class="alert alert-success">Added to this project as <a href="${purl}/Bundle/${a.id}">document ${a.id}</a>.</div>`;
+    }
+    if (d.ips) {
+      if ((ctx.duplicates || []).length > 0) {
+        h += '<div class="alert alert-warning">This document (the same Bundle.identifier) is already here: ' +
+          ctx.duplicates.map(x => `<a href="${escape(ctx.base)}/${encodeURIComponent(x.project_code)}/Bundle/${x.id}">${escape(x.project_name)}, document ${x.id}</a>`).join('; ') + '.</div>';
+      }
+      const offer = ctx.offer || {};
+      if (offer.blocked) {
+        h += `<div class="alert alert-warning">${escape(offer.blocked)}.</div>`;
+      } else {
+        h += `<form method="post" action="${purl}/fetch/${escape(view.token)}/add" class="ips-view-add">${csrfField(ctx.csrf)}` +
+          (offer.needsToken ? '<label for="ips-fetch-token">Submission token</label><input type="password" id="ips-fetch-token" name="token" required autocomplete="off"/>' : '') +
+          `<button type="submit" class="btn btn-primary">Add to ${escape(project.name)}</button>` +
+          '<div class="ips-small"><b>Adding the document to a project makes it visible to everyone</b>: anyone can list, search and read a project\'s documents. ' +
+          'It is processed like any other document.</div></form>';
+      }
+    } else {
+      h += '<p class="ips-small"><i>This is not an IPS document (a document Bundle whose Composition type is LOINC 60591-5), so it can\'t be added to a project.</i></p>';
+    }
+    h += assembledNarrative(d.bundle);
+    h += showHide('the document', `<pre class="ips-json">${escape(JSON.stringify(d.bundle, null, 2))}</pre>`);
+    h += '</div>';
+  }
+  h += '<h3>The requests made</h3>' + traceHtml(r.trace?.entries);
   return h;
 }
 
@@ -2769,6 +3243,9 @@ function signChoices(ctx) {
     h += choice('sign-user', 'You', null, `<a href="${escape(`/auth/login?return=${encodeURIComponent(ctx.here || '/')}`)}">log in</a> to sign as yourself`);
   }
   h += ' ' + choice('sign-system', 'System', s.system.keyId, `the system has no ${escape(words)} key pair`);
+  // Josh Mandel's JAdES proposal (for discussion): signatures.js sign's jades
+  h += ' <label class="ips-sign-choice"><input type="checkbox" name="sign-jades"/> Sign with JAdES</label>' +
+    ' <span class="ips-small">(as proposed: JWS JSON serialization, iat, json-lexical; the system counter-signs with a cSig)</span>';
   return h + '</div>';
 }
 
@@ -2815,7 +3292,7 @@ function documentBanner(durl, modified, ctx) {
     // page asks for JSON and shows the code in a panel over the page
     const form = (kind, title, label) => `<form method="post" action="${durl}/share" class="ips-inline ips-share-form">` + csrfField(ctx.csrf) +
       `<input type="hidden" name="source" value="${which}"/><input type="hidden" name="kind" value="${kind}"/>` +
-      '<input type="hidden" name="signUser" value=""/><input type="hidden" name="signSystem" value=""/><input type="hidden" name="comments" value=""/><input type="hidden" name="narrative" value=""/>' +
+      '<input type="hidden" name="signUser" value=""/><input type="hidden" name="signSystem" value=""/><input type="hidden" name="jades" value=""/><input type="hidden" name="comments" value=""/><input type="hidden" name="narrative" value=""/>' +
       `<button type="submit" class="btn btn-default" title="${escape(title)}">${label}</button></form>`;
     h += '<div class="ips-doc-banner-group"><span class="ips-doc-banner-label">Share</span>' +
       form('shl', `A SMART Health Link to ${what}, as a QR code`, 'SHL') +
@@ -2834,13 +3311,14 @@ function documentBanner(durl, modified, ctx) {
   var sign = banner.querySelector('.ips-sign');
   var signUser = banner.querySelector('[name=sign-user]');
   var signSystem = banner.querySelector('[name=sign-system]');
+  var signJades = banner.querySelector('[name=sign-jades]');
   var comments = banner.querySelector('[name=include-comments]');
   var narrative = banner.querySelector('[name=regenerate-narrative]');
   if (sign) { sign.hidden = false; }
   if (narrative) { banner.querySelector('.ips-narrative-choice').hidden = false; }
   if (comments) { banner.querySelector('.ips-comments-choice').hidden = false; }
   function signing() {
-    return { user: !!(signUser && signUser.checked), system: !!(signSystem && signSystem.checked), comments: !!(comments && comments.checked), narrative: !!(narrative && narrative.checked) };
+    return { user: !!(signUser && signUser.checked), system: !!(signSystem && signSystem.checked), jades: !!(signJades && signJades.checked), comments: !!(comments && comments.checked), narrative: !!(narrative && narrative.checked) };
   }
   // the share forms send the choices too
   function syncShares() {
@@ -2848,11 +3326,12 @@ function documentBanner(durl, modified, ctx) {
     banner.querySelectorAll('.ips-share-form').forEach(function (f) {
       f.querySelector('[name=signUser]').value = s.user ? '1' : '';
       f.querySelector('[name=signSystem]').value = s.system ? '1' : '';
+      f.querySelector('[name=jades]').value = s.jades ? '1' : '';
       f.querySelector('[name=comments]').value = s.comments ? '1' : '';
       f.querySelector('[name=narrative]').value = s.narrative ? '1' : '';
     });
   }
-  [signUser, signSystem, comments, narrative].forEach(function (c) { if (c) { c.addEventListener('change', syncShares); } });
+  [signUser, signSystem, signJades, comments, narrative].forEach(function (c) { if (c) { c.addEventListener('change', syncShares); } });
   syncShares();
   // the document as JSON text: as stored, or a copy the server makes now (signed, with the patient's comments)
   function documentJson() {
@@ -2860,7 +3339,7 @@ function documentBanner(durl, modified, ctx) {
     var req = s.user || s.system || s.comments || s.narrative
       ? fetch(banner.getAttribute('data-signed'), { method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', Accept: 'application/fhir+json', 'X-CSRF-Token': banner.getAttribute('data-csrf') },
-        body: JSON.stringify({ source: banner.getAttribute('data-source'), user: s.user, system: s.system, comments: s.comments, narrative: s.narrative }) })
+        body: JSON.stringify({ source: banner.getAttribute('data-source'), user: s.user, system: s.system, jades: s.jades, comments: s.comments, narrative: s.narrative }) })
       : fetch(banner.getAttribute('data-json'), { headers: { Accept: 'application/fhir+json' }, credentials: 'same-origin' });
     return req.then(function (r) {
       return r.text().then(function (t) {
@@ -3011,7 +3490,6 @@ const VIEWS = [
   ['narrative', 'Narrative'],
   ['structure', 'Structure'],
   ['analysis', 'Analysis'],
-  ['translation', 'Translation'],
   ['terminology', 'Terminology'],
   ['validation', 'Validation'],
   ['national', 'Jurisdictions'],
@@ -3022,10 +3500,12 @@ const VIEWS = [
 ];
 
 // views that were tabs once, so old links still land: generated is now the narrative
-// tab's switch, json is now source
+// tab's switch, json is now source, translation is part of terminology
 const VIEW_ALIASES = {
   generated: { view: 'narrative', narrative: 'generated' },
-  json: { view: 'source' }
+  json: { view: 'source' },
+  // translation and terminology are one view now
+  translation: { view: 'terminology' }
 };
 
 /**
@@ -3079,7 +3559,7 @@ const STEP_LABELS = {
   signatures: ['Signatures', 'view=analysis'],
   nationality: ['Jurisdiction', 'view=analysis'],
   analysis: ['Analysis', 'view=analysis'],
-  translate: ['Translate', 'view=translation'],
+  translate: ['Translate', 'view=terminology'],
   narrative: ['Narrative', 'view=narrative&narrative=generated'],
   validation: ['Validation', 'view=validation'],
   national: ['Jurisdictions', 'view=national'],
@@ -3150,14 +3630,12 @@ function renderDocument(project, row, view, ctx) {
   if (view === 'structure') {
     h += renderStructure(row.bundle);
   } else if (view === 'analysis') {
-    h += renderAnalysis(row, { canManage: ctx.canManage });
+    h += renderAnalysis(row, { canManage: ctx.canManage, base: ctx.base });
   } else if (view === 'source') {
     h += renderSource(row, durl, { ...ctx, projectCode: project.code, docId: row.id });
   } else if (view === 'terminology') {
     // the analysed copy carries the checks; the concepts are the same
-    h += renderTerminology(row.analysed || row.bundle, { ...ctx, analysed: !!row.analysed, docUrl: durl });
-  } else if (view === 'translation') {
-    h += renderTranslation(row, { canManage: ctx.canManage });
+    h += renderTerminology(row.analysed || row.bundle, { ...ctx, analysed: !!row.analysed, row, docUrl: durl });
   } else if (view === 'profiles') {
     h += renderProfileChecks(row, { base: ctx.base, canManage: ctx.canManage });
   } else if (view === 'ai') {
@@ -3165,9 +3643,9 @@ function renderDocument(project, row, view, ctx) {
   } else if (view === 'comments') {
     h += renderPatientComments(row, { ...ctx, docUrl: durl });
   } else if (view === 'validation') {
-    h += renderValidation(row, { level: ctx.level, docUrl: durl, canManage: ctx.canManage });
+    h += renderValidation(row, { level: ctx.level, docUrl: durl, canManage: ctx.canManage, canonicals: ctx.canonicals });
   } else if (view === 'national') {
-    h += renderNational(row, { np: ctx.np, level: ctx.level, docUrl: durl, base: ctx.base, canManage: ctx.canManage });
+    h += renderNational(row, { np: ctx.np, level: ctx.level, docUrl: durl, base: ctx.base, canManage: ctx.canManage, canonicals: ctx.canonicals });
   } else {
     // the narrative: as provided in the document, or as this server generates it
     const generated = ctx.narrative === 'generated';
@@ -3472,7 +3950,7 @@ function renderProjectReport(project, report, out, problem, errors, ctx, maxRows
 
 module.exports = {
   analysisOk,
-  renderHome, renderProjects, renderProject, renderSubmit, renderSettings, renderDocument,
-  assembledNarrative, renderStructure, renderAnalysis, renderTerminology, renderTranslation, renderGenerated, renderAi, renderPatientComments, PATIENT_COMMENT_MAX, renderValidation, renderNational, renderShare, renderCompose, renderComposeChoice, renderPatientEditor, renderPatients, renderPatient, renderProfileChecks,
+  renderHome, renderShlDocumentation, renderEndpointDocumentation, renderAnalysisDocumentation, renderTerminologyDocumentation, renderProjects, renderProject, renderSubmit, renderSettings, renderDocument,
+  assembledNarrative, renderFetchStart, renderFetchSearch, renderFetched, renderStructure, renderAnalysis, renderTerminology, canonicalTextsFor, renderOwnTerminologyResource, renderGenerated, renderAi, renderPatientComments, PATIENT_COMMENT_MAX, renderValidation, renderNational, renderShare, renderCompose, renderComposeChoice, renderPatientEditor, renderPatients, renderPatient, renderProfileChecks,
   renderProfiles, renderProfile, profileCodings, renderNationalProfiles, renderReports, renderReportDefinition, renderReportEditor, renderProjectReports, renderProjectReport, renderQueue, renderViewerStart, renderView, VIEWS, viewOf
 };

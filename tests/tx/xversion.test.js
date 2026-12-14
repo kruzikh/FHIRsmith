@@ -1,4 +1,5 @@
-const { convertResourceToR5, convertResourceFromR5 } = require('../../tx/xversion/xv-resource');
+const { convertResourceToR5, convertResourceToR5Async, convertResourceFromR5 } = require('../../tx/xversion/xv-resource');
+const { EXPANSION_STEP } = require('../../tx/xversion/xv-valueset');
 
 /**
  * Cross-version conversion tests, focused on resources that omit optional
@@ -81,15 +82,21 @@ describe('xversion — filter op _op extension is a well-formed primitive extens
   });
 
   test('R5 -> R3 include filter (op not R3-compatible)', () => {
-    const vs = { resourceType: 'ValueSet', compose: { include: [{ system: 's', filter: [{ property: 'p', op: 'generalizes', value: 'v' }] }] } };
+    const vs = { resourceType: 'ValueSet', compose: { include: [{ system: 's', filter: [{ property: 'p', op: 'descendent-leaf', value: 'v' }] }] } };
     const out = convertResourceFromR5(vs, '3.0');
-    expectWellFormedOp(out.compose.include[0].filter[0], 'generalizes');
+    expectWellFormedOp(out.compose.include[0].filter[0], 'descendent-leaf');
   });
 
   test('R5 -> R3 exclude filter (op not R3-compatible)', () => {
-    const vs = { resourceType: 'ValueSet', compose: { exclude: [{ system: 's', filter: [{ property: 'p', op: 'generalizes', value: 'v' }] }] } };
+    const vs = { resourceType: 'ValueSet', compose: { exclude: [{ system: 's', filter: [{ property: 'p', op: 'descendent-leaf', value: 'v' }] }] } };
     const out = convertResourceFromR5(vs, '3.0');
-    expectWellFormedOp(out.compose.exclude[0].filter[0], 'generalizes');
+    expectWellFormedOp(out.compose.exclude[0].filter[0], 'descendent-leaf');
+  });
+
+  test('R5 -> R3: generalizes is an STU3 operator, and stays as it is', () => {
+    const vs = { resourceType: 'ValueSet', compose: { include: [{ system: 's', filter: [{ property: 'p', op: 'generalizes', value: 'v' }] }] } };
+    const out = convertResourceFromR5(vs, '3.0');
+    expect(out.compose.include[0].filter[0]).toEqual({ property: 'p', op: 'generalizes', value: 'v' });
   });
 });
 
@@ -203,9 +210,11 @@ describe('xversion — CodeSystem filter operator down-conversion (issue #251 pa
     expect(out.filter || []).toHaveLength(0);
   });
 
-  test('R5 -> R3 keeps only R3-compatible operators (generalizes is R4+, so dropped)', () => {
+  // STU3's filter-operator has the same nine operators as R4's, generalizes included
+  // (https://hl7.org/fhir/STU3/codesystem-filter-operator.html): only R5's are dropped
+  test('R5 -> R3 keeps only R3-compatible operators (generalizes is one; child-of is R5, so dropped)', () => {
     const out = convertResourceFromR5(cs(['is-a', 'regex', 'generalizes', 'child-of']), '3.0');
-    expect(out.filter[0].operator).toEqual(['is-a', 'regex']);
+    expect(out.filter[0].operator).toEqual(['is-a', 'regex', 'generalizes']);
   });
 });
 
@@ -296,5 +305,116 @@ describe('xversion — ValueSet compose.property', () => {
     const r4 = convertResourceFromR5(JSON.parse(JSON.stringify(r5)), '4.0');
     expect(r4.compose.extension).toBeUndefined();
     expect(convertResourceToR5(r4, '4.0').compose).toEqual({ include: [{ system: 'http://x' }] });
+  });
+});
+
+describe('xversion — ValueSet expansion from R4 (a stored expansion a client sends)', () => {
+  const X = 'http://hl7.org/fhir/5.0/StructureDefinition/extension-ValueSet.';
+  // as the Java convertors (and valueSetFromR5) write it
+  const r4 = () => ({ resourceType: 'ValueSet', status: 'active', expansion: {
+    timestamp: '2026-12-01T00:00:00Z',
+    extension: [
+      { url: 'http://other/ext', valueString: 'keep-me' },
+      { url: X + 'expansion.property', extension: [
+        { url: 'code', valueCode: 'inactive' }, { url: 'uri', valueUri: 'http://hl7.org/fhir/concept-properties#inactive' }] },
+      { url: X + 'expansion.property', extension: [{ url: 'code', valueCode: 'local' }] },
+      { url: X + 'expansion.next', valueUri: 'http://x/next' }
+    ],
+    contains: [{ system: 'http://x', code: 'a',
+      extension: [{ url: X + 'expansion.contains.property', extension: [{ url: 'code', valueCode: 'inactive' }, { url: 'value', valueBoolean: true }] }],
+      designation: [{ value: 'A', extension: [{ url: X + 'compose.include.concept.designation.additionalUse', valueCoding: { system: 'http://snomed.info/sct', code: '900000000000013009' } }] }],
+      contains: [{ system: 'http://x', code: 'a1',
+        extension: [{ url: X + 'expansion.contains.property', extension: [{ url: 'code', valueCode: 'local' }, { url: 'value', valueCoding: { system: 'http://y', code: 'z' } }] }] }]
+    }]
+  } });
+
+  test('R4 -> R5 lifts expansion.property, next, contains.property and additionalUse out of the extensions', () => {
+    const out = convertResourceToR5(r4(), '4.0');
+    expect(out.expansion.property).toEqual([
+      { code: 'inactive', uri: 'http://hl7.org/fhir/concept-properties#inactive' }, { code: 'local' }]);
+    expect(out.expansion.next).toBe('http://x/next');
+    expect(out.expansion.extension).toEqual([{ url: 'http://other/ext', valueString: 'keep-me' }]);
+    const a = out.expansion.contains[0];
+    expect(a.property).toEqual([{ code: 'inactive', valueBoolean: true }]);
+    expect(a.extension).toBeUndefined();
+    expect(a.designation[0]).toEqual({ value: 'A', additionalUse: [{ system: 'http://snomed.info/sct', code: '900000000000013009' }] });
+    expect(a.contains[0].property).toEqual([{ code: 'local', valueCoding: { system: 'http://y', code: 'z' } }]);
+  });
+
+  test('round trip R5 -> R4 -> R5', () => {
+    const r5 = convertResourceToR5(r4(), '4.0');
+    const back = convertResourceToR5(JSON.parse(JSON.stringify(convertResourceFromR5(r5, '4.0'))), '4.0');
+    expect(back.expansion.property).toEqual(r5.expansion.property);
+    expect(back.expansion.contains[0].property).toEqual(r5.expansion.contains[0].property);
+    expect(back.expansion.contains[0].contains[0].property).toEqual(r5.expansion.contains[0].contains[0].property);
+    expect(back.expansion.next).toBe('http://x/next');
+  });
+
+  test('an R3 expansion too', () => {
+    expect(convertResourceToR5(r4(), '3.0').expansion.property.map(p => p.code)).toEqual(['inactive', 'local']);
+  });
+});
+
+describe('xversion — a request body converted a piece at a time (convertResourceToR5Async)', () => {
+  const X = 'http://hl7.org/fhir/5.0/StructureDefinition/extension-ValueSet.';
+  // an inline value set with a big expansion, as tx-resource in an R4 $validate-code
+  const body = (n) => ({ resourceType: 'Parameters', parameter: [
+    { name: 'coding', valueCoding: { system: 'http://x', code: 'c1' } },
+    { name: 'valueSet', resource: { resourceType: 'ValueSet', url: 'http://x/vs', expansion: {
+      extension: [{ url: X + 'expansion.property', extension: [{ url: 'code', valueCode: 'inactive' }] }],
+      contains: Array.from({ length: n }, (_, i) => ({ system: 'http://x', code: 'c' + i,
+        extension: [{ url: X + 'expansion.contains.property', extension: [{ url: 'code', valueCode: 'inactive' }, { url: 'value', valueBoolean: i % 2 === 0 }] }],
+        contains: i % 100 === 0 ? [{ system: 'http://x', code: 'n' + i, designation: [{ value: 'N',
+          extension: [{ url: X + 'compose.include.concept.designation.additionalUse', valueCoding: { system: 'http://snomed.info/sct', code: '900000000000013009' } }] }] }] : undefined }))
+    } } }
+  ] });
+
+  test('the same result as convertResourceToR5', async () => {
+    for (const v of ['4.0', '3.0']) {
+      const sync = convertResourceToR5(body(2500), v);
+      const async = await convertResourceToR5Async(body(2500), v, { yieldMs: 0, pause: async () => {} });
+      expect(JSON.parse(JSON.stringify(async))).toEqual(JSON.parse(JSON.stringify(sync)));
+    }
+    const vs = convertResourceToR5(body(3), '4.0').parameter[1].resource;
+    expect(vs.expansion.property).toEqual([{ code: 'inactive' }]);
+    expect(vs.expansion.contains[0].property).toEqual([{ code: 'inactive', valueBoolean: true }]);
+    expect(vs.expansion.contains[0].contains[0].designation[0].additionalUse).toEqual([{ system: 'http://snomed.info/sct', code: '900000000000013009' }]);
+  });
+
+  test('it gives other work a turn through a big expansion, in a Parameters and a Bundle', async () => {
+    const items = 3 * EXPANSION_STEP + 50; // and the nested items (one per hundred)
+    let pauses = 0;
+    await convertResourceToR5Async(body(items), '4.0', { yieldMs: 0, pause: async () => { pauses++; } });
+    expect(pauses).toBe(Math.floor((items + Math.ceil(items / 100)) / EXPANSION_STEP));
+
+    pauses = 0;
+    const bundle = { resourceType: 'Bundle', entry: [{ resource: body(items).parameter[1].resource }] };
+    const out = await convertResourceToR5Async(bundle, '4.0', { yieldMs: 0, pause: async () => { pauses++; } });
+    expect(pauses).toBe(3);
+    expect(out.entry[0].resource.expansion.contains[7].property).toEqual([{ code: 'inactive', valueBoolean: false }]);
+  });
+
+  test('only when it has run for yieldMs', async () => {
+    let pauses = 0;
+    await convertResourceToR5Async(body(3 * EXPANSION_STEP), '4.0', { yieldMs: 60000, pause: async () => { pauses++; } });
+    expect(pauses).toBe(0);
+  });
+
+  test('by default with a setImmediate, so a timer queued before it runs in the middle', async () => {
+    const order = [];
+    setImmediate(() => order.push('other'));
+    const run = convertResourceToR5Async(body(20 * EXPANSION_STEP), '4.0', { yieldMs: 0 }).then(() => order.push('converted'));
+    await run;
+    expect(order).toEqual(['other', 'converted']);
+  });
+
+  test('R5, no resource, and other resources pass as convertResourceToR5 does', async () => {
+    const r5 = body(10);
+    expect(await convertResourceToR5Async(r5, '5.0')).toBe(r5);
+    expect(await convertResourceToR5Async(null, '4.0')).toBeNull();
+    const form = { code: 'x' };
+    expect(await convertResourceToR5Async(form, '4.0')).toBe(form);
+    const cs = { resourceType: 'CodeSystem', identifier: { system: 'http://x', value: '1' } };
+    expect((await convertResourceToR5Async(cs, '3.0')).identifier).toEqual([{ system: 'http://x', value: '1' }]);
   });
 });

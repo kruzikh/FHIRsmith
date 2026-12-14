@@ -9,26 +9,23 @@
  * Pairs are drawn at random, half of them from the provider's own descendant data (so most
  * are related, in one direction or the other) and half uniformly (mostly unrelated).
  *
- * LOINC and SNOMED CT run on the test data in the repository. Larger real releases are used as
- * well when given: FHIRSMITH_TEST_LOINC_DB (a Loinc_2.xx.db), FHIRSMITH_TEST_SNOMED_CACHE (a
- * SNOMED .cache), FHIRSMITH_TEST_ICD11_DB (an icd11 .db) and FHIRSMITH_TEST_RXNORM_DB.
+ * SNOMED CT runs on the test edition in the repository (tx/data/snomed, imported as a sqlite-v2
+ * file). ICD-11 runs when given a real database: FHIRSMITH_TEST_ICD11_DB (an icd11 .db). The other
+ * sqlite-v2 providers (LOINC, ...) are checked in the sqlite-v2 suites.
  */
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
-const sqlite3 = require('sqlite3');
+const { SqliteDatabase } = require('../../library/sql/node-sqlite');
 const { OperationContext } = require('../../tx/operation-context');
 const { TestUtilities } = require('../test-utilities');
-const { LoincServicesFactory } = require('../../tx/cs/cs-loinc');
-const { SnomedServicesFactory } = require('../../tx/cs/cs-snomed');
 const { FhirCodeSystemFactory, FhirCodeSystemProvider } = require('../../tx/cs/cs-cs');
 const { CodeSystem } = require('../../tx/library/codesystem');
 const { ICD11ServicesFactory } = require('../../tx/cs/cs-icd11');
 const { CPTServicesFactory } = require('../../tx/cs/cs-cpt');
 const { OMOPServicesFactory } = require('../../tx/cs/cs-omop');
-const { loincTestingDbCopy } = require('../loinc-testing-db');
-const { RxNormServicesFactory } = require('../../tx/cs/cs-rxnorm');
+const { SnomedV2Factory } = require('../../tx/sqlite-v2/snomed');
+const { tmpDir, importSnomedTestEdition } = require('../helpers/sqlite-v2-test-helpers');
 
 /** a seeded random number generator (mulberry32) */
 function rng(seed) {
@@ -84,13 +81,12 @@ async function agree(provider, pairs) {
 }
 
 function dbAll(file, sql, params = []) {
-  return new Promise((resolve, reject) => {
-    const db = new sqlite3.Database(file, sqlite3.OPEN_READONLY);
-    db.all(sql, params, (err, rows) => {
-      db.close();
-      return err ? reject(err) : resolve(rows);
-    });
-  });
+  const db = new SqliteDatabase(file, { readOnly: true });
+  try {
+    return db.all(sql, params);
+  } finally {
+    db.close();
+  }
 }
 
 let opContext;
@@ -98,104 +94,44 @@ beforeAll(async () => {
   opContext = new OperationContext('en', await TestUtilities.loadTranslations(await TestUtilities.loadLanguageDefinitions()));
 });
 
-// -- LOINC ------------------------------------------------------------------------------
+// -- SNOMED CT (sqlite-v2, the test edition) --------------------------------------------
 
-/**
- * A copy of the repository's LOINC test database (data/loinc-testing.db: tests/loinc-testing-db.js),
- * as loading it sets WAL and makes indexes, and other suites copy it.
- */
-const loincCopies = [];
-async function repoLoincDb() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loinc-ancestors-'));
-  loincCopies.push(dir);
-  return loincTestingDbCopy(dir, 'loinc-testing.db');
-}
-afterAll(() => {
-  for (const dir of loincCopies) {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-const loincDbs = [['loinc-testing.db', null], process.env.FHIRSMITH_TEST_LOINC_DB]
-  .filter(f => f && (Array.isArray(f) || fs.existsSync(f))).map(f => (Array.isArray(f) ? f : [path.basename(f), f]));
-
-describe.each(loincDbs)('LOINC ancestorsOf (%s)', (label, given) => {
-  let file;
+describe('SNOMED CT ancestorsOf (sqlite-v2 test edition)', () => {
+  let dir;
   let factory;
   let provider;
   beforeAll(async () => {
-    file = given || await repoLoincDb();
-    factory = new LoincServicesFactory(opContext.i18n, file);
+    dir = tmpDir('sct-ancestors-');
+    factory = new SnomedV2Factory(opContext.i18n, await importSnomedTestEdition(dir));
+    await factory.load();
     provider = await factory.build(opContext, []);
-  }, 120000);
-  afterAll(() => provider && provider.close && provider.close());
-
-  test('agrees with subsumesTest over random pairs', async () => {
-    const random = rng(11);
-    // related pairs, read from the Closure table directly (one direction or the other)
-    const related = await dbAll(file, `SELECT a.Code AS a, d.Code AS d FROM Closure
-        JOIN Codes a ON a.CodeKey = Closure.AncestorKey JOIN Codes d ON d.CodeKey = Closure.DescendentKey
-        ORDER BY random() LIMIT 1500`);
-    const codes = (await dbAll(file, 'SELECT Code FROM Codes ORDER BY random() LIMIT 1500')).map(r => r.Code);
-    const pairs = [];
-    for (const r of related) {
-      pairs.push(random() < 0.5 ? [r.a, r.d] : [r.d, r.a]);
-      // a code with something unrelated, or with a sibling
-      pairs.push([r.d, pick(random, codes)]);
-    }
-    for (let i = 0; i < 1500; i++) {
-      pairs.push([pick(random, codes), pick(random, codes)]);
-    }
-    const counts = await agree(provider, pairs);
-    // the repository's test data is small; a real release gives thousands of each
-    expect(counts.subsumes).toBeGreaterThan(20);
-    expect(counts['subsumed-by']).toBeGreaterThan(20);
-    expect(counts['not-subsumed']).toBeGreaterThan(100);
   }, 300000);
-
-  test('an unknown code, or another spelling of a code, has no set', async () => {
-    const [row] = await dbAll(file, `SELECT Code FROM Codes WHERE Code GLOB '*[A-Z]*' LIMIT 1`);
-    expect(await provider.ancestorsOf('no-such-code')).toBeNull();
-    if (row) {
-      expect(await provider.ancestorsOf(row.Code.toLowerCase())).toBeNull();
-    }
+  afterAll(() => {
+    if (factory) factory.store.close();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
   });
-});
-
-// -- SNOMED CT --------------------------------------------------------------------------
-
-const snomedCaches = [path.resolve(__dirname, '../../tx/data/snomed-testing.cache'), process.env.FHIRSMITH_TEST_SNOMED_CACHE]
-  .filter(f => f && fs.existsSync(f));
-
-describe.each(snomedCaches.map(f => [path.basename(f), f]))('SNOMED CT ancestorsOf (%s)', (label, file) => {
-  let provider;
-  beforeAll(async () => {
-    const factory = new SnomedServicesFactory(opContext.i18n, file);
-    provider = await factory.build(opContext, []);
-  }, 300000);
 
   test('agrees with subsumesTest over random pairs, inactive concepts included', async () => {
     const random = rng(7);
-    const sct = provider.sct;
-    const total = sct.concepts.count();
-    const conceptAt = () => sct.concepts.getConceptByCount(Math.floor(random() * total));
+    const svc = provider._native();
+    const all = factory.store.db.prepare('SELECT id, code FROM concept ORDER BY id').all();
+    expect(all.some(r => !svc.isActive(r.id))).toBe(true);
+    const conceptAt = () => all[Math.floor(random() * all.length)];
     const codes = [];
     for (let i = 0; i < 2000; i++) {
-      codes.push(conceptAt().identity.toString());
+      codes.push(conceptAt().code);
     }
     const pairs = [];
     // related pairs from the descendant closure subsumesTest reads (not the parent walk)
     let tries = 0;
     while (pairs.length < 3000 && tries++ < 200000) {
       const c = conceptAt();
-      const ref = sct.concepts.getAllDesc(c.index);
-      if (ref === 0 || ref === 0xFFFFFFFF) {
+      const desc = svc.descendants(c.id).toArray().filter(d => d !== c.id);
+      if (desc.length === 0) {
         continue;
       }
-      const desc = sct.refs.getReferences(ref);
-      const d = sct.getConceptId(pick(random, desc));
-      const a = c.identity.toString();
-      pairs.push(random() < 0.5 ? [a, d] : [d, a]);
+      const d = svc.getConceptId(pick(random, desc));
+      pairs.push(random() < 0.5 ? [c.code, d] : [d, c.code]);
       pairs.push([d, pick(random, codes)]);
     }
     for (let i = 0; i < 2000; i++) {
@@ -208,14 +144,10 @@ describe.each(snomedCaches.map(f => [path.basename(f), f]))('SNOMED CT ancestors
   }, 300000);
 
   test('an expression, or a concept written another way, has no set', async () => {
-    const sct = provider.sct;
-    let id = null;
-    for (let i = 0; i < sct.concepts.count() && !id; i++) {
-      const c = sct.concepts.getConceptByCount(i);
-      if (sct.getConceptParents(c.index).length > 0) {
-        id = c.identity.toString();
-      }
-    }
+    const svc = provider._native();
+    const row = factory.store.db.prepare('SELECT id, code FROM concept ORDER BY id').all()
+      .find(r => svc.getConceptParents(r.id).length > 0);
+    const id = row.code;
     const display = await provider.display(id);
     expect((await provider.ancestorsOf(id)).size).toBeGreaterThan(0);
     expect(await provider.ancestorsOf(`${id} |${display}|`)).toBeNull();
@@ -285,7 +217,11 @@ describe('CodeSystem resource ancestorsOf', () => {
 // -- ICD-11 (only with a real database) ---------------------------------------------------
 
 const icd11Db = process.env.FHIRSMITH_TEST_ICD11_DB;
-(icd11Db && fs.existsSync(icd11Db) ? describe : describe.skip)('ICD-11 ancestorsOf', () => {
+describe('ICD-11 ancestorsOf', () => {
+  if (!(icd11Db && fs.existsSync(icd11Db))) {
+    test.skip('needs the ICD-11 database (FHIRSMITH_TEST_ICD11_DB)', () => {});
+    return;
+  }
   test.each(['mms', 'foundation'])('agrees with subsumesTest over random pairs (%s)', async (systemCode) => {
     const factory = new ICD11ServicesFactory(opContext.i18n, icd11Db, systemCode);
     await factory.load();
@@ -319,9 +255,7 @@ const flat = [
   ['CPT', () => new CPTServicesFactory(opContext.i18n, path.resolve(__dirname, '../../tx/data/cpt-fragment.db')),
     path.resolve(__dirname, '../../tx/data/cpt-fragment.db'), 'SELECT code FROM Concepts LIMIT 20'],
   ['OMOP', () => new OMOPServicesFactory(opContext.i18n, path.resolve(__dirname, '../../tx/data/omop-fragment.db')),
-    path.resolve(__dirname, '../../tx/data/omop-fragment.db'), 'SELECT concept_id AS code FROM Concepts LIMIT 20'],
-  ['RxNorm', () => new RxNormServicesFactory(opContext.i18n, process.env.FHIRSMITH_TEST_RXNORM_DB),
-    process.env.FHIRSMITH_TEST_RXNORM_DB, `SELECT DISTINCT RXCUI AS code FROM rxnconso WHERE SAB = 'RXNORM' LIMIT 20`]
+    path.resolve(__dirname, '../../tx/data/omop-fragment.db'), 'SELECT concept_id AS code FROM Concepts LIMIT 20']
 ].filter(([, , file]) => file && fs.existsSync(file));
 
 describe.each(flat)('%s ancestorsOf', (label, makeFactory, file, sql) => {

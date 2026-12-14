@@ -42,7 +42,8 @@ const EDITIONS = {
   '5631000179106': { name: 'Uruguay Edition', code: 'UY' },
   '731000124108': { name: 'US Edition', code: 'US' },
   '21000325107': { name: 'Chilean Edition', code: 'CL' },
-  '5991000124107': { name: 'US Edition (with ICD-10-CM maps)', code: 'US+' }
+  '5991000124107': { name: 'US Edition (with ICD-10-CM maps)', code: 'US+' },
+  '11010000107' : { name: 'LOINC Module', code: 'LOINC' }
 };
 
 /**
@@ -98,12 +99,82 @@ const SNOMED_LINKABLE_EDITIONS = new Set([
   '5631000179106', // Uruguay
   '731000124108', // US
   '5991000124107', // US (with ICD-10-CM maps)
+  '11010000107', // LOINC module
   '827022005' // IPS Terminology
 ]);
 
+/**
+ * The link a page gives a SNOMED CT code (the same links as SnomedUtilities.getSctLink in
+ * org.hl7.fhir.core): a concept links to snomed.info, which redirects to a browser - in its
+ * edition when that is one snomed.info knows (SNOMED_LINKABLE_EDITIONS), otherwise without an
+ * edition. Anything that isn't a concept id (an expression) links to the browser's home page.
+ * Both engines use it (cs-snomed.js, sqlite-v2/snomed.js).
+ * @param {string|null} code - the concept id; null for an expression that isn't one concept
+ * @param {string} versionUri - the edition's version (http://snomed.info/sct/<edition>/version/<date>)
+ * @returns {string}
+ */
+function snomedCodeLink(code, versionUri) {
+  if (!code || !/^\d+$/.test(code)) {
+    return 'https://browser.ihtsdotools.org/';
+  }
+  const m = /^http:\/\/snomed\.info\/sct\/(\d+)/.exec(versionUri || '');
+  if (m && SNOMED_LINKABLE_EDITIONS.has(m[1])) {
+    return `http://snomed.info/sct/${m[1]}/id/${code}`;
+  }
+  return `http://snomed.info/id/${code}`;
+}
+
+// the SNOMED CT releases this server has loaded (version URIs, with the module id and date:
+// http://snomed.info/sct/<module>/version/<date>), from either engine
+const LOADED_RELEASES = new Set();
+
+function releaseKey(versionUri) {
+  const m = /^http:\/\/snomed\.info\/x?sct\/(\d+)\/version\/(\d{8})$/.exec(versionUri || '');
+  return m ? `${m[1]}/${m[2]}` : null;
+}
+
+/** A SNOMED CT release has been loaded (cs-snomed.js and sqlite-v2/snomed.js call this on load). */
+function noteLoadedRelease(versionUri) {
+  const k = releaseKey(versionUri);
+  if (k) {
+    LOADED_RELEASES.add(k);
+  }
+}
+
+/**
+ * The version a translation into an edition reports: the release the source edition depends
+ * on, if this server holds that release; otherwise just the edition - a server must not hand
+ * out codes of a release it does not hold (nothing it says about them could be checked here).
+ * @param {string} moduleId - the target edition's module
+ * @param {string|null} effectiveTime - the release the source depends on (yyyymmdd), if stated
+ * @returns {string} http://snomed.info/sct/<module>[/version/<date>]
+ */
+function heldReleaseVersion(moduleId, effectiveTime) {
+  if (effectiveTime && LOADED_RELEASES.has(`${moduleId}/${effectiveTime}`)) {
+    return `http://snomed.info/sct/${moduleId}/version/${effectiveTime}`;
+  }
+  return `http://snomed.info/sct/${moduleId}`;
+}
+
+/**
+ * The catalog name of a SNOMED CT release: 'SCT Test Set' for a
+ * test edition (an xsct version URI), else 'SCT ' and the edition's code from EDITIONS ('SCT
+ * Unknown Edition' when the table doesn't have it). The reader works it out when it loads a file,
+ * so an edition added to EDITIONS is named without a re-import.
+ * @param {string} version - the version URI
+ * @param {string} edition - the edition's module id
+ */
+function sctCatalogName(version, edition) {
+  return String(version || '').includes('xsct') ? 'SCT Test Set' : `SCT ${editionCode(edition) || 'Unknown Edition'}`;
+}
+
 module.exports = {
   EDITIONS,
+  sctCatalogName,
+  noteLoadedRelease,
+  heldReleaseVersion,
   SNOMED_LINKABLE_EDITIONS,
   editionName,
-  editionCode
+  editionCode,
+  snomedCodeLink
 };

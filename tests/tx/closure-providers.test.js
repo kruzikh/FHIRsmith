@@ -9,29 +9,26 @@
  * must be the same, and with the hook no pair of codes the provider has sets for may need a
  * subsumesTest.
  *
- * The codes are a mix of related and unrelated ones read from the provider's own data:
- * LOINC terms and the parts above them, SNOMED CT concepts (inactive ones included) and their
- * descendants, a CodeSystem resource with several parents per code and a cycle. The
- * repository's test data is always used; a real release as well when FHIRSMITH_TEST_LOINC_DB,
- * FHIRSMITH_TEST_SNOMED_CACHE or FHIRSMITH_TEST_ICD11_DB names one.
+ * The codes are a mix of related and unrelated ones read from the provider's own data: SNOMED CT
+ * concepts (inactive ones included) and their descendants, from the test edition in the
+ * repository (tx/data/snomed, imported as a sqlite-v2 file), a CodeSystem resource with several
+ * parents per code and a cycle, and ICD-11 when FHIRSMITH_TEST_ICD11_DB names a release.
  */
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
-const sqlite3 = require('sqlite3');
+const { SqliteDatabase } = require('../../library/sql/node-sqlite');
 const ClosureWorker = require('../../tx/workers/closure');
 const { ClosureStore } = require('../../tx/closure/closure-store');
 const { OperationContext } = require('../../tx/operation-context');
 const { TestUtilities } = require('../test-utilities');
-const { LoincServicesFactory } = require('../../tx/cs/cs-loinc');
-const { SnomedServicesFactory } = require('../../tx/cs/cs-snomed');
 const { FhirCodeSystemFactory } = require('../../tx/cs/cs-cs');
 const { CodeSystem } = require('../../tx/library/codesystem');
 const { ICD11ServicesFactory } = require('../../tx/cs/cs-icd11');
 const { CPTServicesFactory } = require('../../tx/cs/cs-cpt');
 const { OMOPServicesFactory } = require('../../tx/cs/cs-omop');
-const { loincTestingDbCopy } = require('../loinc-testing-db');
+const { SnomedV2Factory } = require('../../tx/sqlite-v2/snomed');
+const { tmpDir, importSnomedTestEdition } = require('../helpers/sqlite-v2-test-helpers');
 
 /** a seeded random number generator (mulberry32), so a failure can be reproduced */
 function rng(seed) {
@@ -55,13 +52,12 @@ function shuffle(random, list) {
 }
 
 function dbAll(file, sql, params = []) {
-  return new Promise((resolve, reject) => {
-    const db = new sqlite3.Database(file, sqlite3.OPEN_READONLY);
-    db.all(sql, params, (err, rows) => {
-      db.close();
-      return err ? reject(err) : resolve(rows);
-    });
-  });
+  const db = new SqliteDatabase(file, { readOnly: true });
+  try {
+    return db.all(sql, params);
+  } finally {
+    db.close();
+  }
 }
 
 function entriesOf(cm) {
@@ -180,83 +176,43 @@ async function sameBothWays(provider, adds) {
   return pairwise.resync.length;
 }
 
-// -- LOINC: terms, and parts they sit under --------------------------------------------------
-
-/**
- * A copy of the repository's LOINC test database (data/loinc-testing.db: tests/loinc-testing-db.js),
- * as loading it sets WAL and makes indexes, and other suites copy it.
- */
-const loincCopies = [];
-async function repoLoincDb() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loinc-ancestors-'));
-  loincCopies.push(dir);
-  return loincTestingDbCopy(dir, 'loinc-testing.db');
-}
-afterAll(() => {
-  for (const dir of loincCopies) {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-const loincDbs = [['loinc-testing.db', null], process.env.FHIRSMITH_TEST_LOINC_DB]
-  .filter(f => f && (Array.isArray(f) || fs.existsSync(f))).map(f => (Array.isArray(f) ? f : [path.basename(f), f]));
-
-describe.each(loincDbs)('$closure with LOINC ancestorsOf (%s)', (label, given) => {
-  test('the same table with and without the hook, terms and parts', async () => {
-    const file = given || await repoLoincDb();
-    const factory = new LoincServicesFactory(opContext.i18n, file);
-    const provider = await factory.build(opContext, []);
-    try {
-      // terms that sit under parts, and some of those parts (most terms are leaves)
-      const related = await dbAll(file, `SELECT a.Code AS a, d.Code AS d FROM Closure
-          JOIN Codes a ON a.CodeKey = Closure.AncestorKey JOIN Codes d ON d.CodeKey = Closure.DescendentKey
-          WHERE Closure.AncestorKey <> Closure.DescendentKey ORDER BY random() LIMIT 150`);
-      const other = (await dbAll(file, 'SELECT Code FROM Codes ORDER BY random() LIMIT 150')).map(r => r.Code);
-      const codes = [...new Set([...related.flatMap(r => [r.a, r.d]), ...other])];
-      const adds = batches(rng(21), codes, SIZES);
-      expect(await sameBothWays(provider, adds)).toBeGreaterThan(20);
-    } finally {
-      provider.close();
-    }
-  }, 300000);
-});
-
 // -- SNOMED CT: concepts, inactive ones included, and their descendants ----------------------
 
-const snomedCaches = [path.resolve(__dirname, '../../tx/data/snomed-testing.cache'), process.env.FHIRSMITH_TEST_SNOMED_CACHE]
-  .filter(f => f && fs.existsSync(f));
+describe('$closure with SNOMED CT ancestorsOf (sqlite-v2 test edition)', () => {
+  let dir;
+  let factory;
+  beforeAll(async () => {
+    dir = tmpDir('sct-closure-');
+    factory = new SnomedV2Factory(i18n, await importSnomedTestEdition(dir));
+    await factory.load();
+  }, 300000);
+  afterAll(() => {
+    if (factory) factory.store.close();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  });
 
-describe.each(snomedCaches.map(f => [path.basename(f), f]))('$closure with SNOMED CT ancestorsOf (%s)', (label, file) => {
   test('the same table with and without the hook, inactive concepts included', async () => {
-    const factory = new SnomedServicesFactory(opContext.i18n, file);
     const provider = await factory.build(opContext, []);
-    const sct = provider.sct;
+    const svc = provider._native();
     const random = rng(23);
-    const total = sct.concepts.count();
+    const all = factory.store.db.prepare('SELECT id, code FROM concept ORDER BY id').all();
     const codes = new Set();
     // inactive concepts: no active is-a, so related to nothing, whatever inactive rows they have
-    const inactive = [];
-    for (let i = 0; i < total; i++) {
-      const c = sct.concepts.getConceptByCount(i);
-      if (!sct.isActive(c.index)) {
-        inactive.push(c.identity.toString());
-      }
-    }
+    const inactive = all.filter(r => !svc.isActive(r.id)).map(r => r.code);
     for (const id of shuffle(random, inactive).slice(0, 30)) {
       codes.add(id);
     }
     let tries = 0;
     while (codes.size < 330 && tries++ < 100000) {
-      const c = sct.concepts.getConceptByCount(Math.floor(random() * total));
-      if (!sct.isActive(c.index)) {
+      const c = all[Math.floor(random() * all.length)];
+      if (!svc.isActive(c.id)) {
         continue;
       }
-      codes.add(c.identity.toString());
-      const ref = sct.concepts.getAllDesc(c.index);
-      if (ref !== 0 && ref !== 0xFFFFFFFF) {
-        const desc = sct.refs.getReferences(ref);
+      codes.add(c.code);
+      const desc = svc.descendants(c.id).toArray().filter(d => d !== c.id);
+      if (desc.length > 0) {
         for (let i = 0; i < 2; i++) {
-          codes.add(sct.getConceptId(desc[Math.floor(random() * desc.length)]));
+          codes.add(svc.getConceptId(desc[Math.floor(random() * desc.length)]));
         }
       }
     }
@@ -319,7 +275,11 @@ describe('$closure with CodeSystem resource ancestorsOf', () => {
 // -- ICD-11 (only with a real database) ---------------------------------------------------------
 
 const icd11Db = process.env.FHIRSMITH_TEST_ICD11_DB;
-(icd11Db && fs.existsSync(icd11Db) ? describe : describe.skip)('$closure with ICD-11 ancestorsOf', () => {
+describe('$closure with ICD-11 ancestorsOf', () => {
+  if (!(icd11Db && fs.existsSync(icd11Db))) {
+    test.skip('needs the ICD-11 database (FHIRSMITH_TEST_ICD11_DB)', () => {});
+    return;
+  }
   test.each(['mms', 'foundation'])('the same table with and without the hook (%s)', async (systemCode) => {
     const factory = new ICD11ServicesFactory(opContext.i18n, icd11Db, systemCode);
     await factory.load();
@@ -352,12 +312,19 @@ describe.each(flat)('$closure with %s ancestorsOf', (label, makeFactory, file, s
       await factory.load();
     }
     const provider = await factory.build(opContext, []);
-    const codes = (await dbAll(file, sql)).map(r => String(r.code));
-    const pairwise = await run(provider, batches(rng(51), codes, SIZES), false);
-    const hooked = await run(provider, batches(rng(51), codes, SIZES), true);
-    expect(hooked.responses).toEqual(pairwise.responses);
-    expect(hooked.resync).toEqual([]);
-    expect(pairwise.calls.subsumesTest).toBeGreaterThan(0);
-    expect(hooked.calls.subsumesTest).toBe(0);
+    try {
+      const codes = dbAll(file, sql).map(r => String(r.code));
+      const pairwise = await run(provider, batches(rng(51), codes, SIZES), false);
+      const hooked = await run(provider, batches(rng(51), codes, SIZES), true);
+      expect(hooked.responses).toEqual(pairwise.responses);
+      expect(hooked.resync).toEqual([]);
+      expect(pairwise.calls.subsumesTest).toBeGreaterThan(0);
+      expect(hooked.calls.subsumesTest).toBe(0);
+    } finally {
+      provider.close();
+      if (factory.close) {
+        await factory.close();
+      }
+    }
   });
 });
